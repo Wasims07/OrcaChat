@@ -351,26 +351,3 @@ export function describeProvider(modelId: string): string {
     return "Local (Ollama)";
   return "OpenRouter (auto-routed)";
 }
-
-// True when the selected model runs fully on the user's own machine (e.g.
-// Ollama on localhost). In that case no conversation data ever leaves the
-// device — used for the "data leaves device" privacy indicator.
-export function isLocalModel(modelId: string, baseUrl?: string): boolean {
-  const b = (baseUrl || "").toLowerCase();
-  if (
-    b.includes("localhost") ||
-    b.includes("127.0.0.1") ||
-    b.includes("0.0.0.0") ||
-    b.includes("::1") ||
-    b.includes("ollama")
-  ) {
-    return true;
-  }
-  const id = (modelId || "").toLowerCase();
-  return (
-    id.includes("ollama") ||
-    id.includes("localhost") ||
-    /^ctx[:\/]/.test(id) ||
-    /^\.\.\//.test(id)
-  );
-}

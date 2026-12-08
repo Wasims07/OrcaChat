@@ -10,7 +10,7 @@ import Redis from "ioredis";
 
 let redis: Redis | null = null;
 
-function getRedis(): Redis | null {
+export function getRedis(): Redis | null {
   const url = process.env.REDIS_URL;
   if (!url) return null;
   if (!redis) {

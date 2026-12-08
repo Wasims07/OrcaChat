@@ -51,27 +51,27 @@ export default function ConfirmDialog({
     >
       <div
         ref={dialogRef}
-        className="w-full max-w-sm rounded-md border border-[#30363d] bg-[#161b22] p-6 shadow-2xl animate-in slide-in-from-left-4 duration-200 md:ml-4"
+        className="w-full max-w-sm rounded-md border border-[#333333] bg-[#121212] p-6 shadow-2xl animate-in slide-in-from-left-4 duration-200 md:ml-4"
       >
         {/* Header */}
         <div className="flex items-center justify-between mb-4">
-          <h3 className="text-[17px] font-semibold text-[#e6edf3]">{title}</h3>
+          <h3 className="text-[17px] font-semibold text-[#f5f5f5]">{title}</h3>
           <button
             onClick={onCancel}
-            className="rounded-md p-1 text-[#8b949e] hover:bg-[#21262d] hover:text-[#c9d1d9] transition"
+            className="rounded-md p-1 text-[#9a9a9a] hover:bg-[#242424] hover:text-[#d4d4d4] transition"
           >
             <X size={18} />
           </button>
         </div>
 
         {/* Message */}
-        <p className="text-[14px] text-[#8b949e] leading-relaxed">{message}</p>
+        <p className="text-[14px] text-[#9a9a9a] leading-relaxed">{message}</p>
 
         {/* Buttons */}
         <div className="mt-6 flex gap-3">
           <button
             onClick={onCancel}
-            className="flex-1 rounded-md border border-[#30363d] bg-[#21262d] px-4 py-2.5 text-[14px] font-medium text-[#8b949e] transition hover:bg-[#30363d] hover:text-[#c9d1d9]"
+            className="flex-1 rounded-md border border-[#333333] bg-[#242424] px-4 py-2.5 text-[14px] font-medium text-[#9a9a9a] transition hover:bg-[#333333] hover:text-[#d4d4d4]"
           >
             {cancelText}
           </button>
@@ -79,8 +79,8 @@ export default function ConfirmDialog({
             onClick={onConfirm}
             className={`flex-1 rounded-md px-4 py-2.5 text-[14px] font-medium text-white transition ${
               danger
-                ? "bg-[#da3633] hover:bg-[#f85149]"
-                : "bg-[#1f6feb] hover:bg-[#388bfd]"
+                ? "bg-[#2f2f2f] hover:bg-[#3a3a3a]"
+                : "bg-[#3a3a3a] dc-l-ab hover:bg-[#4a4a4a] dc-l-abh"
             }`}
           >
             {confirmText}

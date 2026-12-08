@@ -76,9 +76,9 @@ Open [http://localhost:3000](http://localhost:3000) — the built-in free tier w
 4. **Run checks locally** before pushing:
 
    ```bash
-   npm run lint   # ESLint
-   npm run test   # Vitest unit tests
-   npm run build  # Production build
+   npm run lint      # ESLint
+   npm run typecheck # TypeScript, no emit
+   npm run build     # Production build
    ```
 
 5. **Commit** using the [Commit Conventions](#commit-conventions) below, then push and open a pull request.
@@ -96,7 +96,6 @@ components/
 ├── Settings/         # Settings + privacy notice modal
 └── UI/               # Shared UI primitives
 lib/                  # Crypto, storage, security, providers, OCR, language detection
-__tests__/            # Vitest unit tests (storage, auto-delete, boundaries, pinning)
 ```
 
 Keep related files with their feature area — e.g. new chat logic goes in `components/Chat/`, new client utilities in `lib/`, new endpoints in `app/api/`.
@@ -110,23 +109,17 @@ Keep related files with their feature area — e.g. new chat logic goes in `comp
 - **No external dependencies without discussion** — if a new library is needed, explain why in the PR description.
 - **Security-sensitive code** — never log, print, or persist API keys, tokens, or message content. See [Privacy & Security Rules](#privacy--security-rules).
 
-## Testing
+## Verification
 
-The project uses [Vitest](https://vitest.dev) with a real IndexedDB implementation (`fake-indexeddb`).
+There is no automated test suite. Verify changes with static analysis and a production build — both must pass before you push:
 
 ```bash
-npm test        # Run the full suite
-npm run test    # (alias for the above)
+npm run typecheck  # TypeScript, no emit
+npm run lint       # ESLint
+npm run build      # Production build (also catches server/client boundary errors)
 ```
 
-When you add or change logic, **add or update tests**. The existing suite covers:
-
-- Chat storage round-trips
-- Session auto-delete and pinning
-- Free-tier boundaries
-- Crypto round-trips
-
-Any PR that changes behavior without tests will likely be sent back for updates.
+`npm run build` is the strongest of the three: it type-checks, lints the graph, and fails loudly on things like a Server Component importing a browser-only module.
 
 ## Commit Conventions
 
@@ -139,7 +132,6 @@ We follow **Conventional Commits**. Use a concise imperative subject line under 
 | `docs:`   | Documentation only (README, guides, JSDoc)| `docs: add CONTRIBUTING guide`            |
 | `chore:`  | Maintenance, tooling, CI, deps            | `chore: pin redis adapter version`        |
 | `refactor:`| Code changes with no behavior change      | `refactor: extract web search client`     |
-| `test:`   | Adding/fixing tests                       | `test: cover chat auto-delete window`     |
 | `perf:`   | Performance improvements                  | `perf: lazy-load tesseract workers`       |
 
 **Example:**
@@ -159,7 +151,7 @@ Added a max-height and overflow-y scroll.
 1. **Open a PR** against the `main` branch with a clear title (`feat: …`, `fix: …`, `docs: …`).
 2. In the description, explain **what** changed and **why**, plus how you tested it.
 3. Reference any related issue (`Fixes #12`).
-4. Ensure CI checks pass: ESLint, Vitest, and a production build.
+4. Ensure the checks pass: `npm run typecheck`, `npm run lint`, and a production build.
 5. Keep the PR small. If it grows beyond one concern, split it into multiple PRs.
 6. Be responsive to review comments — incorporate feedback, then re-request review.
 

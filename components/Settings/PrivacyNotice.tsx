@@ -17,35 +17,41 @@ import {
   grantPrivacyConsent,
   markPrivacyNoticeSeen,
 } from "@/lib/profile";
+import { useT, type Dictionary } from "@/lib/i18n";
 
 type PrivacyNoticeProps = {
   onOpenPrivacy: () => void;
 };
 
-const HIGHLIGHTS = [
+const HIGHLIGHTS: {
+  icon: typeof Lock;
+  titleKey: keyof Dictionary & string;
+  descKey: keyof Dictionary & string;
+}[] = [
   {
     icon: Lock,
-    title: "Local-first storage",
-    desc: "Your chats are encrypted and stored on your device via IndexedDB. Nothing is uploaded to our servers.",
+    titleKey: "notice.storage.title",
+    descKey: "notice.storage.desc",
   },
   {
     icon: Globe,
-    title: "Online model providers",
-    desc: "When using online models (OpenRouter, OpenAI, Claude, etc.), your current prompt is sent to that provider to generate a reply.",
+    titleKey: "notice.providers.title",
+    descKey: "notice.providers.desc",
   },
   {
     icon: Server,
-    title: "No tracking, no analytics",
-    desc: "We do not use tracking cookies, analytics scripts, or behavioral fingerprinting of any kind.",
+    titleKey: "notice.tracking.title",
+    descKey: "notice.tracking.desc",
   },
   {
     icon: Cookie,
-    title: "No personal data collection",
-    desc: "No email, phone number, or account required. Preferences are stored locally in your browser only.",
+    titleKey: "notice.collection.title",
+    descKey: "notice.collection.desc",
   },
 ];
 
 export default function PrivacyNotice({ onOpenPrivacy }: PrivacyNoticeProps) {
+  const t = useT();
   const [visible, setVisible] = useState(false);
   const [acknowledged, setAcknowledged] = useState(false);
 
@@ -76,47 +82,53 @@ export default function PrivacyNotice({ onOpenPrivacy }: PrivacyNoticeProps) {
         className={`
           relative flex w-full max-w-lg flex-col
           max-h-[90vh]
-          rounded-lg border border-[#30363d] bg-[#0d1117]
-          shadow-[0_32px_80px_rgba(0,0,0,0.7)]
+          rounded-lg border border-[#333333] bg-[#0a0a0a]
+          shadow-[0_32px_80px_rgba(0, 0, 0, 0.7)]
           animate-in zoom-in-95 duration-300
           max-sm:max-w-[92vw] max-sm:max-h-[85vh]
           ${acknowledged ? "animate-out zoom-out-95 fade-out duration-300" : ""}
         `}
       >
         {/* Top accent line */}
-        <div className="h-[2px] w-full shrink-0 rounded-t-lg bg-gradient-to-r from-transparent via-[#1f6feb] to-transparent" />
+        <div className="h-[2px] w-full shrink-0 rounded-t-lg bg-gradient-to-r from-transparent via-[#3a3a3a] dc-l-grad to-transparent" />
 
         {/* Header with OrcaChat logo */}
         <div className="flex shrink-0 items-center justify-center gap-2.5 px-6 pt-5 pb-2 max-sm:px-4 max-sm:pt-4 max-sm:pb-1">
           {/* eslint-disable-next-line @next/next/no-img-element */}
           <img
-            src="/orca-logo.png"
-            alt="OrcaChat"
+            src="/brand/icon-dark.svg"
+            alt={t("notice.appName")}
             width={32}
             height={32}
-            className="h-8 w-8 rounded-md object-contain select-none max-sm:h-6 max-sm:w-6"
+            className="h-8 w-8 rounded-md object-contain select-none max-sm:h-6 max-sm:w-6 hidden dark:block"
           />
-          <span className="text-[17px] font-bold tracking-tight text-[#e6edf3] max-sm:text-[15px]">
-            OrcaChat
+          <img
+            src="/brand/icon-light.svg"
+            alt={t("notice.appName")}
+            width={32}
+            height={32}
+            className="h-8 w-8 rounded-md object-contain select-none max-sm:h-6 max-sm:w-6 block dark:hidden"
+          />
+          <span className="text-[17px] font-bold tracking-tight text-[#f5f5f5] max-sm:text-[15px]">
+            {t("notice.appName")}
           </span>
-          <span className="ml-1 rounded-full border border-[#30363d] bg-[#21262d] px-2 py-0.5 text-[10px] font-medium text-[#8b949e]">
-            Privacy
+          <span className="ml-1 rounded-full border border-[#333333] bg-[#242424] px-2 py-0.5 text-[10px] font-medium text-[#9a9a9a]">
+            {t("notice.badge")}
           </span>
         </div>
 
         {/* Scrollable content area */}
         <div className="min-h-0 flex-1 overflow-y-auto px-6 py-4 max-sm:px-4 max-sm:py-3">
           <div className="flex items-start gap-3">
-            <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border border-[#1f6feb]/20 bg-[#1f6feb]/10 max-sm:h-8 max-sm:w-8">
-              <ShieldCheck size={18} className="text-[#58a6ff] max-sm:h-4 max-sm:w-4" />
+            <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border border-[#d4d4d4]/20 dc-l-ad-soft bg-[#3a3a3a]/10 dc-l-at max-sm:h-8 max-sm:w-8">
+              <ShieldCheck size={18} className="text-[#e5e5e5] dc-l-a max-sm:h-4 max-sm:w-4" />
             </div>
             <div className="min-w-0">
-              <p className="text-[14px] font-semibold text-[#e6edf3] max-sm:text-[13px]">
-                How OrcaChat handles your data
+              <p className="text-[14px] font-semibold text-[#f5f5f5] max-sm:text-[13px]">
+                {t("notice.title")}
               </p>
-              <p className="mt-1.5 text-[12.5px] leading-relaxed text-[#8b949e] max-sm:text-[12px]">
-                We believe in transparency. Here&apos;s what happens with your data when
-                you use OrcaChat.
+              <p className="mt-1.5 text-[12.5px] leading-relaxed text-[#9a9a9a] max-sm:text-[12px]">
+                {t("notice.intro")}
               </p>
             </div>
           </div>
@@ -124,16 +136,16 @@ export default function PrivacyNotice({ onOpenPrivacy }: PrivacyNoticeProps) {
           {/* Highlight list */}
           <div className="mt-4 space-y-2.5 max-sm:mt-3 max-sm:space-y-2">
             {HIGHLIGHTS.map((item) => (
-              <div key={item.title} className="flex gap-3 max-sm:gap-2.5">
-                <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-md border border-[#30363d] bg-[#161b22] max-sm:h-7 max-sm:w-7">
-                  <item.icon size={14} className="text-[#8b949e] max-sm:h-3.5 max-sm:w-3.5" />
+              <div key={item.titleKey} className="flex gap-3 max-sm:gap-2.5">
+                <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-md border border-[#333333] bg-[#121212] max-sm:h-7 max-sm:w-7">
+                  <item.icon size={14} className="text-[#9a9a9a] max-sm:h-3.5 max-sm:w-3.5" />
                 </div>
                 <div className="min-w-0 pt-0.5">
-                  <p className="text-[13px] font-medium text-[#c9d1d9] max-sm:text-[12px]">
-                    {item.title}
+                  <p className="text-[13px] font-medium text-[#d4d4d4] max-sm:text-[12px]">
+                    {t(item.titleKey)}
                   </p>
-                  <p className="mt-0.5 text-[12px] leading-relaxed text-[#8b949e] max-sm:text-[11.5px]">
-                    {item.desc}
+                  <p className="mt-0.5 text-[12px] leading-relaxed text-[#9a9a9a] max-sm:text-[11.5px]">
+                    {t(item.descKey)}
                   </p>
                 </div>
               </div>
@@ -141,12 +153,11 @@ export default function PrivacyNotice({ onOpenPrivacy }: PrivacyNoticeProps) {
           </div>
 
           {/* Divider */}
-          <div className="my-4 h-px bg-[#21262d] max-sm:my-3" />
+          <div className="my-4 h-px bg-[#242424] max-sm:my-3" />
 
           {/* Bottom note */}
-          <p className="text-[11.5px] leading-relaxed text-[#6e7681] max-sm:text-[11px]">
-            By continuing you acknowledge this notice. You can review our full
-            privacy policy at any time from Settings.{" "}
+          <p className="text-[11.5px] leading-relaxed text-[#7a7a7a] max-sm:text-[11px]">
+            {t("notice.acknowledge")}{" "}
             <button
               type="button"
               onClick={() => {
@@ -154,30 +165,30 @@ export default function PrivacyNotice({ onOpenPrivacy }: PrivacyNoticeProps) {
                 setVisible(false);
                 onOpenPrivacy();
               }}
-              className="inline-flex items-center gap-0.5 font-medium text-[#58a6ff] transition hover:text-[#79c0ff]"
+              className="inline-flex items-center gap-0.5 font-medium text-[#e5e5e5] dc-l-a transition hover:text-[#ffffff] dc-l-a"
             >
-              Privacy Policy
+              {t("settings.legal.privacyPolicy")}
               <ExternalLink size={10} />
             </button>
           </p>
         </div>
 
         {/* Actions — pinned to bottom */}
-        <div className="flex shrink-0 items-center justify-end gap-2 border-t border-[#21262d] bg-[#161b22] px-6 py-3 rounded-b-lg max-sm:px-4 max-sm:py-2.5">
+        <div className="flex shrink-0 items-center justify-end gap-2 border-t border-[#242424] bg-[#121212] px-6 py-3 rounded-b-lg max-sm:px-4 max-sm:py-2.5">
           <button
             type="button"
             onClick={dismiss}
-            className="rounded-md border border-[#30363d] px-3.5 py-1.5 text-[12.5px] font-medium text-[#8b949e] transition hover:bg-[#21262d] hover:text-[#c9d1d9]"
+            className="rounded-md border border-[#333333] px-3.5 py-1.5 text-[12.5px] font-medium text-[#9a9a9a] transition hover:bg-[#242424] hover:text-[#d4d4d4]"
           >
-            Dismiss
+            {t("common.dismiss")}
           </button>
           <button
             type="button"
             onClick={accept}
-            className="flex items-center gap-1.5 rounded-md bg-[#238636] px-4 py-1.5 text-[12.5px] font-medium text-white transition hover:bg-[#2ea043]"
+            className="flex items-center gap-1.5 rounded-md bg-[#3a3a3a] dc-l-ab px-4 py-1.5 text-[12.5px] font-medium text-white transition hover:bg-[#4a4a4a] dc-l-abh"
           >
             <Check size={14} strokeWidth={2.5} />
-            Accept
+            {t("notice.accept")}
           </button>
         </div>
       </div>

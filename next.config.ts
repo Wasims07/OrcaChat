@@ -1,58 +1,46 @@
 import type { NextConfig } from "next";
 
 const nextConfig: NextConfig = {
-  // ✅ Standalone output for Docker deployments.
-  // On Vercel it's ignored anyway and, as of Next.js 16.3, breaks the build
-  // (adapter + standalone omits next-server.js.nft.json → ENOENT). Disable it
-  // there and keep it for self-hosting via the Dockerfile.
+  // Standalone output for Docker deployments. On Vercel it's ignored anyway
+  // and, as of Next.js 16.3, breaks the build (adapter + standalone omits
+  // next-server.js.nft.json -> ENOENT). Disable it there and keep it for
+  // self-hosting via the Dockerfile.
   output: process.env.VERCEL ? undefined : "standalone",
 
-  // ✅ Keep existing
-  serverExternalPackages: ['pdf-parse'],
-  
-  // ✅ Turbopack configuration (Next.js 16.3.1)
+  // pdf-parse ships a test fixture that pulls in the whole filesystem when
+  // bundled, so it has to stay external.
+  serverExternalPackages: ["pdf-parse"],
+
   turbopack: {
     // Pin the project root so Turbopack doesn't resolve node_modules/lockfiles
     // up into the home directory (avoids the stray package-lock warning).
     root: __dirname,
   },
-  
-  // ❌ REMOVE swcMinify - no longer needed in Next.js 16
-  // swcMinify is enabled by default
-  
-  // ✅ Remove console logs in production (faster)
-  compiler: {
-    removeConsole: process.env.NODE_ENV === 'production',
-  },
-  
-  // ✅ Webpack optimizations
-  webpack: (config) => {
-    // Optimize bundle size
-    config.optimization = {
-      ...config.optimization,
-      moduleIds: 'deterministic',
-      chunkIds: 'deterministic',
-    };
-    
-    return config;
-  },
-  
-  // ✅ Experimental features
-  experimental: {
-    optimizeCss: true,
-    scrollRestoration: true,
-  },
-  
-  // ✅ Image optimization
-  images: {
-    unoptimized: process.env.NODE_ENV === 'development',
-    formats: ['image/avif', 'image/webp'],
-  },
-  
-  // ✅ Production optimizations
-  productionBrowserSourceMaps: false,
 
-  // ✅ Security headers on every response (hardening: clickjacking, MIME
+  compiler: {
+    removeConsole: process.env.NODE_ENV === "production",
+  },
+
+  experimental: {
+    optimizeCss: false,
+    scrollRestoration: true,
+    // Only list packages that are imported directly. `@tiptap/extensions` is a
+    // transitive dependency of `@tiptap/starter-kit`; adding its barrel here
+    // made Turbopack walk every extension on the first compile (~34s -> ~8s
+    // cold first response once removed). `lucide-react` is optimized by default.
+    optimizePackageImports: ["@tiptap/react", "@tiptap/starter-kit"],
+  },
+
+  images: {
+    unoptimized: process.env.NODE_ENV === "development",
+    formats: ["image/avif", "image/webp"],
+  },
+
+  productionBrowserSourceMaps: false,
+  compress: true,
+  poweredByHeader: false,
+
+  // Security headers on every response (hardening: clickjacking, MIME
   // sniffing, referrer leakage, and a baseline Content-Security-Policy).
   // Notes:
   //  - 'unsafe-inline' in script-src is required for Next's RSC bootstrap

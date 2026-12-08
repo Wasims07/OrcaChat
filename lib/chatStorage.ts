@@ -5,6 +5,7 @@ import {
   decompressBytes,
   decryptString,
 } from "@/lib/chatCrypto";
+import { extractKeywords } from "@/lib/nlp";
 
 export type MessageSource = {
   title: string;
@@ -14,12 +15,34 @@ export type MessageSource = {
   snippet?: string;
 };
 
+/** An image produced by the image generator and attached to a reply. */
+export type MessageImage = {
+  /**
+   * Inline data URL. The provider hands back a signed CDN link that expires,
+   * so the bytes are kept with the message instead — otherwise a generated
+   * image would rot in the chat history within hours.
+   */
+  dataUrl: string;
+  /** The prompt the image was generated from. Doubles as the visible caption. */
+  prompt: string;
+  bytes: number;
+  aspectRatio: string;
+};
+
 export type ChatMessage = {
   id: number;
   role: "user" | "assistant";
   content: string;
   /** Reference websites linked to an assistant reply. */
   sources?: MessageSource[];
+  /** Set when this reply is a generated image rather than text. */
+  image?: MessageImage;
+  /**
+   * Set when this reply is a generated document (resume, letter, report, ...).
+   * Stored so the download card survives a reload without having to re-run
+   * intent detection over the whole history.
+   */
+  documentType?: string;
 };
 
 export type ChatSession = {
@@ -28,10 +51,12 @@ export type ChatSession = {
   messages: ChatMessage[];
   createdAt: string;
   updatedAt: string;
-  /** Last time the chat was opened/viewed by the user. Used for the 7-day
-   *  auto-delete timer (falls back to `updatedAt` for older sessions). */
+  /** Last time the chat was opened/viewed by the user. Combined with
+   *  `updatedAt`/`createdAt` (latest wins) to drive the 7-day auto-delete. */
   lastOpenedAt?: string;
+  /** Exempt from the 7-day auto-delete. */
   isPinned?: boolean;
+  /** Exempt from the 7-day auto-delete. */
   isArchived?: boolean;
 };
 
@@ -111,6 +136,21 @@ async function idbDelete(id: string): Promise<void> {
   });
 }
 
+// Delete many session records in a single transaction. One round trip instead
+// of N, and all-or-nothing so a sweep never leaves a half-pruned store behind.
+async function idbDeleteMany(ids: string[]): Promise<void> {
+  if (ids.length === 0) return;
+  const db = await openChatDB();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(STORE_NAME, "readwrite");
+    const store = tx.objectStore(STORE_NAME);
+    for (const id of ids) store.delete(id);
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error);
+    tx.onabort = () => reject(tx.error);
+  });
+}
+
 // Read all session records from IndexedDB, decrypt + decompress each.
 async function idbGetAll(): Promise<ChatSession[]> {
   const db = await openChatDB();
@@ -182,11 +222,14 @@ async function migrateFromLocalStorage(): Promise<void> {
 // 7-day auto-delete (professional expiry model).
 //
 // A chat lives for AUTO_DELETE_DAYS (7 days) measured from its LAST activity:
-//   - "activity" = the last time it was opened (`lastOpenedAt`), or, for very
-//     old sessions that predate that field, its last update (`updatedAt`).
-//   - Opening/re-opening a chat resets the clock by stamping a fresh
-//     `lastOpenedAt`, giving it 7 more days (see markChatOpened).
-//   - Pinned chats are exempt and never expire.
+//   - "activity" = the most recent of `lastOpenedAt` (opened/viewed),
+//     `updatedAt` (message sent / renamed / pinned) and `createdAt`.
+//   - Opening/re-opening a chat stamps a fresh `lastOpenedAt` (see
+//     markChatOpened); sending a message bumps `updatedAt`. Either one buys
+//     the chat 7 more days.
+//   - Pinned AND archived chats are exempt and never expire.
+//   - A record whose timestamps are all unparseable gets one final window
+//     rather than being kept forever, so corrupt data cannot leak storage.
 //
 // Expiry is enforced in TWO complementary ways:
 //   1. On every sweep (app load, 6-hourly, tab-visible) expired chats are
@@ -199,26 +242,63 @@ async function migrateFromLocalStorage(): Promise<void> {
 
 const MAX_AGE_MS = AUTO_DELETE_DAYS * 24 * 60 * 60 * 1000;
 
+// Latest usable activity timestamp on a session, or null when the record has
+// no parseable date at all (corrupt payload / very old legacy blob).
+function lastActivityAt(s: ChatSession): number | null {
+  const stamps = [s.lastOpenedAt, s.updatedAt, s.createdAt]
+    .filter((v): v is string => typeof v === "string" && v.length > 0)
+    .map((v) => new Date(v).getTime())
+    .filter((t) => Number.isFinite(t));
+  return stamps.length > 0 ? Math.max(...stamps) : null;
+}
+
 // Absolute expiry timestamp for a session (ms since epoch), or Infinity if it
-// can never expire (pinned). Uses last-open when available, else last-update.
+// can never expire.
+//
+// Exempt: PINNED and ARCHIVED chats. Archiving is an explicit "keep this"
+// action, so it must survive auto-delete just like pinning does.
+//
+// Otherwise the clock runs from the MOST RECENT activity, which is the latest
+// of `lastOpenedAt` (opened/viewed), `updatedAt` (message sent/renamed) and
+// `createdAt`. Taking the max matters: a chat opened a while ago but messaged
+// in today is still active and must not be swept out from under the user.
+//
+// An undatable record is treated as expired. It is repaired (given a valid
+// `updatedAt`) by pruneStaleChats before this runs, which both preserves the
+// conversation and keeps it on the normal 7-day clock from then on.
 function sessionExpiresAt(s: ChatSession): number {
-  if (s.isPinned) return Infinity;
-  const lastActive = s.lastOpenedAt || s.updatedAt;
-  const t = new Date(lastActive).getTime();
-  return Number.isFinite(t) ? t + MAX_AGE_MS : Infinity;
+  if (s.isPinned || s.isArchived) return Infinity;
+  const lastActive = lastActivityAt(s);
+  return lastActive === null ? 0 : lastActive + MAX_AGE_MS;
 }
 
 function isSessionExpired(s: ChatSession, now = Date.now()): boolean {
   return now > sessionExpiresAt(s);
 }
 
-// Delete every expired (non-pinned) chat from IndexedDB and return what kept.
-async function pruneStaleChats(sessions: ChatSession[]): Promise<ChatSession[]> {
+// Delete every expired chat from IndexedDB and return what kept.
+// `repaired` reports whether any kept record had its broken timestamps fixed,
+// so callers know to persist the repair.
+async function pruneStaleChats(
+  sessions: ChatSession[]
+): Promise<{ kept: ChatSession[]; repaired: boolean }> {
   const now = Date.now();
   const kept: ChatSession[] = [];
   const staleIds: string[] = [];
+  let repaired = false;
 
   for (const s of sessions) {
+    if (lastActivityAt(s) === null) {
+      // Self-heal instead of letting a corrupt record live forever: stamp a
+      // sane clock so the ordinary 7-day policy applies to it from now on.
+      if (!s.isPinned && !s.isArchived) {
+        const stamp = new Date(now).toISOString();
+        s.createdAt = stamp;
+        s.updatedAt = stamp;
+        delete s.lastOpenedAt;
+        repaired = true;
+      }
+    }
     if (isSessionExpired(s, now)) {
       staleIds.push(s.id);
     } else {
@@ -227,13 +307,11 @@ async function pruneStaleChats(sessions: ChatSession[]): Promise<ChatSession[]> 
   }
 
   if (staleIds.length > 0) {
-    for (const id of staleIds) {
-      await idbDelete(id);
-    }
+    await idbDeleteMany(staleIds);
     console.log(`🗑️ chatStorage: auto-deleted ${staleIds.length} stale chat(s) (>${AUTO_DELETE_DAYS}d)`);
   }
 
-  return kept;
+  return { kept, repaired };
 }
 
 // Best-effort: physically remove any expired chats from IndexedDB as soon as
@@ -285,10 +363,11 @@ async function hydrate(): Promise<void> {
 
   try {
     const sessions = await idbGetAll();
-    // Auto-delete stale (unpinned, >7 days) chats.
-    cache = await pruneStaleChats(sessions);
-    // Persist back if any were pruned (so the deletions stick).
-    if (cache.length !== sessions.length) {
+    // Auto-delete stale (unpinned/unarchived, >7 days) chats.
+    const { kept, repaired } = await pruneStaleChats(sessions);
+    cache = kept;
+    // Persist back if any were pruned or repaired (so the changes stick).
+    if (repaired || cache.length !== sessions.length) {
       schedulePersist();
     }
   } catch (error) {
@@ -308,7 +387,9 @@ function ensureHydrated(): Promise<void> {
 async function rehydrate(): Promise<void> {
   try {
     const sessions = await idbGetAll();
-    cache = await pruneStaleChats(sessions);
+    const { kept, repaired } = await pruneStaleChats(sessions);
+    cache = kept;
+    if (repaired) schedulePersist();
   } catch {
     cache = [];
   }
@@ -377,15 +458,19 @@ async function runBackgroundPrune(): Promise<void> {
   pruneInFlight = (async () => {
     try {
       if (typeof window === "undefined" || cache === null) return;
-      const kept = await pruneStaleChats(cache);
-      // Only persist when something actually changed (a chat was removed).
-      if (kept.length !== cache.length) {
+      const { kept, repaired } = await pruneStaleChats(cache);
+      // Only persist when something actually changed (a chat was removed or a
+      // corrupt record's timestamps were repaired).
+      if (repaired || kept.length !== cache.length) {
         cache = kept;
         schedulePersist();
         notifyChatUpdate();
       }
-    } catch {
-      // Pruning is best-effort; never let it break the app.
+    } catch (error) {
+      // Pruning is best-effort and must never break the app — but it must not
+      // fail silently either: a failed sweep means expired chats stay on disk
+      // and storage keeps growing with no indication why.
+      console.error("❌ chatStorage: background auto-delete sweep failed", error);
     } finally {
       pruneInFlight = null;
     }
@@ -449,7 +534,21 @@ export function saveChatSession(session: ChatSession): void {
   const existingIndex = sessions.findIndex((s) => s.id === session.id);
 
   if (existingIndex !== -1) {
-    sessions[existingIndex] = session;
+    // MERGE, never blind-replace. Callers persist partial session objects (see
+    // the saveChatSession calls in MainChat) that carry only id/title/messages/
+    // createdAt/updatedAt. Replacing the record outright silently dropped
+    // `isPinned`, `isArchived` and `lastOpenedAt` — which are precisely the
+    // fields that decide whether a chat is exempt from the 7-day auto-delete.
+    // A pinned chat would quietly become deletable after one message.
+    const existing = sessions[existingIndex];
+    sessions[existingIndex] = {
+      ...existing,
+      ...session,
+      createdAt: session.createdAt || existing.createdAt,
+      lastOpenedAt: session.lastOpenedAt ?? existing.lastOpenedAt,
+      isPinned: session.isPinned ?? existing.isPinned,
+      isArchived: session.isArchived ?? existing.isArchived,
+    };
   } else {
     sessions.unshift(session);
   }
@@ -503,6 +602,8 @@ export async function deleteChatSession(id: string): Promise<void> {
   await idbDelete(id).catch((err) =>
     console.error("❌ chatStorage: failed to delete chat from IndexedDB", err)
   );
+  // Clean up any generated documents for this chat (best-effort).
+  void fetch(`/api/documents/chat/${encodeURIComponent(id)}`, { method: "DELETE" }).catch(() => {});
   notifyChatUpdate();
 }
 
@@ -547,19 +648,52 @@ export function getArchivedChats(): ChatSession[] {
   return sessions.filter((s) => s.isArchived === true);
 }
 
-// Get pinned chats
-export function getPinnedChats(): ChatSession[] {
-  const sessions = getChatSessions();
-  return sessions.filter((s) => s.isPinned === true);
-}
-
 // Generate a title from the first message
 export function generateTitle(messages: ChatMessage[]): string {
   if (messages.length === 0) return "New Chat";
   const firstMessage = messages[0].content;
   const lines = firstMessage.split("\n");
   const firstLine = lines[0] || firstMessage;
-  return firstLine.length > 30 ? firstLine.substring(0, 30) + "..." : firstLine;
+  if (firstLine.length <= 30) return firstLine;
+  const keywords = extractKeywords(firstLine, 3);
+  if (keywords.length > 0) {
+    const keywordTitle = keywords.join(" ");
+    return keywordTitle.length > 30
+      ? keywordTitle.substring(0, 30) + "..."
+      : keywordTitle;
+  }
+  return firstLine.substring(0, 30) + "...";
+}
+
+// Cross-chat message search. Returns every message (across all sessions) whose
+// content contains the query, ranked by (chat-title hits first, then message
+// recency within that chat).
+export type MessageSearchHit = {
+  chatId: string;
+  chatTitle: string;
+  message: ChatMessage;
+  titleHit: boolean;
+};
+
+export function searchMessages(query: string): MessageSearchHit[] {
+  const q = query.trim().toLowerCase();
+  if (!q || !cache) return [];
+  const hits: MessageSearchHit[] = [];
+  for (const session of cache) {
+    const titleHit =
+      session.title.toLowerCase().includes(q) ||
+      session.messages[0]?.content.toLowerCase().includes(q);
+    for (const msg of session.messages) {
+      if (msg.content && msg.content.toLowerCase().includes(q)) {
+        hits.push({ chatId: session.id, chatTitle: session.title, message: msg, titleHit: !!titleHit });
+      }
+    }
+  }
+  hits.sort((a, b) => {
+    if (a.titleHit !== b.titleHit) return a.titleHit ? -1 : 1;
+    return 0;
+  });
+  return hits;
 }
 
 // Create a new chat session ID
@@ -581,17 +715,4 @@ export function clearAllChats(): void {
     console.error("❌ chatStorage: failed to clear IndexedDB", err)
   );
   notifyChatUpdate();
-}
-
-// Get chat count
-export function getChatCount(): number {
-  const sessions = getChatSessions();
-  return sessions.length;
-}
-
-// Export chat as JSON
-export function exportChatToJSON(id: string): string | null {
-  const session = getChatSession(id);
-  if (!session) return null;
-  return JSON.stringify(session, null, 2);
 }

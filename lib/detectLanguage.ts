@@ -1,17 +1,17 @@
-// Lightweight language guesser used to hint the model's reply language and to
-// pick a Web Speech language tag. It runs in BOTH the browser (speech input)
-// and on the server (system-prompt hint), so it must stay small — it contains
-// NO statistical language models (the `franc` package is kept server-side in
-// detectLanguageFull.ts to avoid shipping hundreds of KB to the browser).
+// Lightweight language guesser. Its only remaining consumer is the Web Speech
+// language tag in the composer, so it runs in the browser and must stay small —
+// it contains NO statistical language models.
 //
-// Strategy (chat messages are short and often defeat statistical guessers):
+// Strategy (spoken dictation is short and often defeats statistical guessers):
 //  1. SCRIPT DOMINANCE: a script (Devanagari, Malayalam, Arabic, CJK…) only
-//     "wins" if it accounts for a large share of the message's letters. A
-//     quoted foreign word inside an English question must NOT flip it.
+//     "wins" if it accounts for a large share of the text's letters. A quoted
+//     foreign word inside an English phrase must NOT flip it.
 //  2. Latin-script stopword scoring (covers ~25 major languages reliably,
 //     with a bias toward English when two languages tie).
-//  The server additionally layers in `franc` (see detectLanguageFull.ts) for
-//  long/ambiguous text when it wants a finer-grained guess.
+//
+// It previously also hinted the model's reply language on the server, layered
+// with `franc`. That feature is gone — the Settings language now switches the
+// interface only — so the `franc` dependency went with it.
 
 const MIN_SCRIPT_SHARE = 0.35;
 
@@ -174,9 +174,9 @@ function scriptShare(
   return count / totalLetters;
 }
 
-function detectLatin(sample: string): string | null {
+function detectLatin(sample: string): { language: string | null; hits: number; words: number } {
   const words = wordsOf(sample);
-  if (words.length === 0) return null;
+  if (words.length === 0) return { language: null, hits: 0, words: 0 };
 
   let bestLang: string | null = null;
   let bestHits = 0;
@@ -196,7 +196,7 @@ function detectLatin(sample: string): string | null {
   if (bestHits > 0 && bestLang !== "English" && (scores.get("English") ?? 0) >= bestHits) {
     bestLang = "English";
   }
-  return bestLang;
+  return { language: bestLang, hits: bestHits, words: words.length };
 }
 
 function detectCyrillic(sample: string): string {
@@ -210,30 +210,105 @@ function detectCyrillic(sample: string): string {
  * avoids the `franc` statistical model to keep the browser bundle small.
  */
 export function detectLanguage(text: string | null | undefined): string | null {
-  if (!text || !text.trim()) return null;
+  return detectLanguageDetailed(text).language;
+}
+
+/** What the detector saw, so callers can judge how much to trust it. */
+export type LanguageDetection = {
+  /** English language name, or null when nothing could be determined. */
+  language: string | null;
+  /**
+   * Strongest non-Latin script present (e.g. "Hindi", "Arabic"), reported
+   * whenever it is meaningfully present — not only once it dominates.
+   */
+  script: string | null;
+  /** Share of letters belonging to `script` (0–1). */
+  scriptShare: number;
+  /** True when `scriptShare` cleared the dominance threshold. */
+  scriptDominates: boolean;
+  /** Distinct stopwords matched for a Latin-script guess. */
+  stopwordHits: number;
+  /** Total word tokens considered for Latin-script scoring. */
+  words: number;
+  /** True when a Cyrillic script dominated (language resolved to ru/uk/bg/…). */
+  cyrillic: boolean;
+};
+
+/**
+ * Same detection as {@link detectLanguage}, but also reports the evidence.
+ *
+ * The reply-language resolver needs this because a bare language name hides how
+ * weak the guess was: `detectLatin` will happily return a language from a
+ * SINGLE stopword hit, which is how "explain React hooks" style messages end up
+ * mislabelled. Callers that act on the result (rather than merely hinting at
+ * it) must gate on `stopwordHits` / `scriptDominates`.
+ */
+export function detectLanguageDetailed(text: string | null | undefined): LanguageDetection {
+  const empty: LanguageDetection = {
+    language: null, script: null, scriptShare: 0, scriptDominates: false,
+    stopwordHits: 0, words: 0, cyrillic: false,
+  };
+  if (!text || !text.trim()) return empty;
   const sample = text.slice(0, 1200);
 
   const letters = sample.match(/\p{L}/gu);
   const totalLetters = letters ? letters.length : 0;
-  if (totalLetters === 0) return null;
+  if (totalLetters === 0) return empty;
+  const words = wordsOf(sample).length;
 
-  // 1) Script dominance — a script must dominate BEFORE it counts. Devi/Malayalam
-  //    quotes inside otherwise-English text will now fall through to English.
-  if (scriptShare(DEVANAGARI_START, DEVANAGARI_END, sample, totalLetters) >= MIN_SCRIPT_SHARE) {
-    return "Hindi";
-  }
-  for (const [start, end, lang] of SCRIPT_RANGES) {
-    const share = scriptShare(start, end, sample, totalLetters);
-    if (lang === "Arabic" && share >= MIN_SCRIPT_SHARE) {
-      return PERSIAN_LETTERS.test(sample) ? "Persian" : "Arabic";
+  // Strongest non-Latin script in the message, whatever its share. Tracked even
+  // when it does not dominate so code-switched text ("explain hooks: machine
+  // learning क्या है") can still be recognised as Hindi.
+  let bestScript: string | null = null;
+  let bestShare = 0;
+  const consider = (lang: string, share: number) => {
+    if (share > bestShare) {
+      bestShare = share;
+      bestScript = lang;
     }
-    if (share >= MIN_SCRIPT_SHARE) return lang;
-  }
+  };
+  consider("Devanagari", scriptShare(DEVANAGARI_START, DEVANAGARI_END, sample, totalLetters));
+  for (const [start, end, lang] of SCRIPT_RANGES) consider(lang, scriptShare(start, end, sample, totalLetters));
   const cyrillicShare = scriptShare(CYRILLIC_START, CYRILLIC_END, sample, totalLetters);
+
+  const withScript = (dominates: boolean): LanguageDetection => ({
+    ...empty,
+    script: bestScript,
+    scriptShare: bestShare,
+    scriptDominates: dominates,
+    words,
+  });
+
+  // 1) Script dominance — a script must dominate BEFORE it counts. A quoted
+  //    foreign word inside an English question must not flip the answer.
+  if (bestShare >= MIN_SCRIPT_SHARE) {
+    const language =
+      bestScript === "Arabic"
+        ? PERSIAN_LETTERS.test(sample)
+          ? "Persian"
+          : "Arabic"
+        : bestScript === "Devanagari"
+          ? "Hindi"
+          : bestScript;
+    return { ...withScript(true), language };
+  }
   if (cyrillicShare >= MIN_SCRIPT_SHARE) {
-    return detectCyrillic(sample);
+    return {
+      ...withScript(false),
+      language: detectCyrillic(sample),
+      script: "Cyrillic",
+      scriptShare: cyrillicShare,
+      scriptDominates: true,
+      cyrillic: true,
+    };
   }
 
   // 2) Latin-script stopword scoring.
-  return detectLatin(sample);
+  const latin = detectLatin(sample);
+  return {
+    ...withScript(false),
+    language: latin.language,
+    stopwordHits: latin.hits,
+    words: latin.words,
+  };
 }

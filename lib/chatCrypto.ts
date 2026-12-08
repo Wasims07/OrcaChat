@@ -131,20 +131,6 @@ export async function decryptString(
   }
 }
 
-// In-memory cache of the session index (names + flags only) so the sidebar
-// does not have to decrypt full message bodies on every render.
-export function isCryptoAvailable(): boolean {
-  try {
-    return (
-      typeof window !== "undefined" &&
-      typeof crypto !== "undefined" &&
-      !!crypto.subtle
-    );
-  } catch {
-    return false;
-  }
-}
-
 // =========================================
 // Compression helpers (gzip via CompressionStream)
 // =========================================

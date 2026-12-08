@@ -13,6 +13,7 @@ import {
   Mic,
   ArrowUp,
   ArrowDown,
+  Search,
   Paperclip,
   Globe,
   Maximize2,
@@ -24,12 +25,30 @@ import {
   Loader2,
   Upload,
   Languages,
+  ShieldOff,
 } from "lucide-react";
 
 import { detectLanguage, speechLangTag } from "@/lib/detectLanguage";
+import { looksLikeNewsQuery } from "@/lib/newsIntent";
+import { getAnonClientToken } from "@/lib/clientToken";
+import { useT } from "@/lib/i18n";
+import {
+  ASPECT_RATIO_LABELS,
+  IMAGE_ASPECT_RATIOS,
+  IMAGE_OUTPUT_FORMATS,
+  OUTPUT_FORMAT_LABELS,
+  parseAspectRatio,
+  parseOutputFormat,
+  type ImageAspectRatio,
+  type ImageOutputFormat,
+} from "@/lib/imageOptions";
+import { LinkPreview } from "./LinkPreview";
 
 // Speech input language options. The top entry (auto) detects the language from
 // text already typed, or falls back to the browser's UI language.
+//
+// Endonyms, not copy: these strings are matched against lib/detectLanguage and
+// persisted in localStorage, so they must stay language-neutral identifiers.
 const SPEECH_LANGUAGES = [
   "Auto",
   "Arabic",
@@ -85,6 +104,22 @@ function getSpeechRecognitionCtor(): SpeechRecognitionCtor | undefined {
     | undefined;
 }
 
+/**
+ * Tools selectable from the chevron next to "+". Only one is active at a time;
+ * "chat" is the absence of a tool.
+ */
+export type ComposerMode = "chat" | "image" | "deepSearch" | "document";
+
+/** Dictionary keys for the three tool modes, in the order the "+" menu lists them. */
+const MODE_LABEL_KEYS: Record<
+  Exclude<ComposerMode, "chat">,
+  "composer.modeImage" | "composer.modeDeepSearch" | "composer.modeDocument"
+> = {
+  image: "composer.modeImage",
+  deepSearch: "composer.modeDeepSearch",
+  document: "composer.modeDocument",
+};
+
 type ChatInputProps = {
   onSend: (message: string, files?: File[]) => void;
   onStop?: () => void;
@@ -97,7 +132,84 @@ type ChatInputProps = {
   freeLimitReached?: boolean;
   onAddKey?: () => void;
   onTakeGuide?: () => void;
+  /**
+   * Which tool the next send will use. "chat" is the default text reply.
+   * The chevron next to + opens a menu listing these; the active one is shown
+   * as a label above the chatbar.
+   */
+  composerMode?: ComposerMode;
+  onComposerModeChange?: (mode: ComposerMode) => void;
+  /** Remaining daily image allowance, or null while it is still being fetched. */
+  imageQuota?: { remaining: number; limit: number } | null;
+  /** Output shape and encoding for the next generation, in image mode only. */
+  imageAspectRatio?: ImageAspectRatio;
+  onImageAspectRatioChange?: (ratio: ImageAspectRatio) => void;
+  imageFormat?: ImageOutputFormat;
+  onImageFormatChange?: (format: ImageOutputFormat) => void;
+  /** Optional node rendered in the composer's bottom-right action row (e.g. model selector). */
+  modelSelector?: React.ReactNode;
 };
+
+export type ChatInputHandle = {
+  setInput: (value: string) => void;
+};
+
+type LinkPreviewData = {
+  url: string;
+  title: string | null;
+  description: string | null;
+  image: string | null;
+  siteName: string | null;
+  favicon: string | null;
+  /**
+   * Set by the server when the adult-content filter matched. The preview is
+   * then simply not rendered — no error, no banner. The URL itself is still
+   * sent normally when the message goes out.
+   */
+  skipped?: boolean;
+};
+
+const URL_REGEX = /(https?:\/\/[^\s]+)/i;
+
+function extractUrl(text: string): string | null {
+  const match = text.match(URL_REGEX);
+  if (!match) return null;
+  let url = match[1];
+  url = url.replace(/[.,;:!?)\]}'"]+$/, "");
+  try {
+    const parsed = new URL(url);
+    if (!["http:", "https:"].includes(parsed.protocol)) return null;
+    return url;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Pull a specific URL out of the draft, leaving readable text behind.
+ *
+ * Used when the adult-content filter blocks a link: the composer should not
+ * still be holding the URL the app just declined to open.
+ *
+ * Only the URL that was actually flagged is removed — a blanket regex replace
+ * would also delete a second link the filter never inspected, which is not the
+ * user's decision to lose. Whitespace is tidied afterwards so
+ * "look at https://x.com please" becomes "look at please" and not
+ * "look at  please".
+ */
+function stripUrlFromText(text: string, url: string): string {
+  if (!url) return text;
+  // The extracted URL has sentence punctuation trimmed off it, so "see X." has
+  // the full stop sitting just outside the match. Consume any run of trailing
+  // punctuation along with the URL, or it is orphaned into the draft.
+  const escaped = url.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const pattern = new RegExp(`${escaped}[.,;:!?)\\]}'"]*`, "g");
+  return text
+    .replace(pattern, " ")
+    .replace(/[ \t]{2,}/g, " ")
+    .replace(/[ \t]+$/gm, "")
+    .trim();
+}
 
 // File type icons
 const getFileIcon = (fileName: string) => {
@@ -105,27 +217,27 @@ const getFileIcon = (fileName: string) => {
   
   // Images
   if (['png', 'jpg', 'jpeg', 'gif', 'svg', 'webp', 'bmp', 'ico'].includes(ext || '')) {
-    return <ImageIcon size={16} className="text-blue-400" />;
+    return <ImageIcon size={16} className="text-neutral-400" />;
   }
   
   // PDF
   if (['pdf'].includes(ext || '')) {
-    return <FileText size={16} className="text-red-400" />;
+    return <FileText size={16} className="text-neutral-400" />;
   }
   
   // Word documents
   if (['doc', 'docx'].includes(ext || '')) {
-    return <FileText size={16} className="text-blue-500" />;
+    return <FileText size={16} className="text-neutral-400" />;
   }
   
   // Excel
   if (['xls', 'xlsx', 'csv'].includes(ext || '')) {
-    return <FileText size={16} className="text-green-500" />;
+    return <FileText size={16} className="text-neutral-400" />;
   }
   
   // Code files
   if (['js', 'jsx', 'ts', 'tsx', 'py', 'java', 'html', 'css', 'json', 'xml'].includes(ext || '')) {
-    return <FileText size={16} className="text-yellow-500" />;
+    return <FileText size={16} className="text-neutral-400" />;
   }
   
   // Text files
@@ -156,6 +268,7 @@ function FilePreviewModal({
   onClose: () => void;
   isOpen: boolean;
 }) {
+  const t = useT();
   const [content, setContent] = useState<string>("");
   const [isLoading, setIsLoading] = useState(false);
 
@@ -170,16 +283,16 @@ function FilePreviewModal({
         const result = e.target?.result;
         if (typeof result === "string") {
           const preview = result.length > 5000 
-            ? result.substring(0, 5000) + "\n\n... (preview truncated)" 
+            ? result.substring(0, 5000) + "\n\n" + t("common.truncated")
             : result;
           setContent(preview);
         } else {
-          setContent("📷 Image file (preview not available)");
+          setContent(t("composer.imageNoPreview"));
         }
         setIsLoading(false);
       };
       reader.onerror = () => {
-        setContent("❌ Error reading file");
+        setContent(t("composer.fileReadError"));
         setIsLoading(false);
       };
       
@@ -189,7 +302,7 @@ function FilePreviewModal({
         reader.readAsText(file);
       }
     }
-  }, [file, isOpen]);
+  }, [file, isOpen, t]);
   /* eslint-enable react-hooks/set-state-in-effect */
 
   if (!isOpen || !file) return null;
@@ -208,7 +321,7 @@ function FilePreviewModal({
       <div
         className="
           relative max-w-3xl w-full max-h-[90vh] mx-4
-          bg-[#161b22] border border-[#30363d]
+          bg-[#121212] border border-[#333333]
           rounded-md shadow-2xl
           overflow-hidden
           animate-in zoom-in-95 duration-200
@@ -216,21 +329,21 @@ function FilePreviewModal({
         onClick={(e) => e.stopPropagation()}
       >
         {/* Header */}
-        <div className="flex items-center justify-between px-6 py-4 border-b border-[#30363d]">
+        <div className="flex items-center justify-between px-6 py-4 border-b border-[#333333]">
           <div className="flex items-center gap-3 min-w-0">
-            <div className="w-10 h-10 rounded-md bg-[#21262d] flex items-center justify-center flex-shrink-0">
+            <div className="w-10 h-10 rounded-md bg-[#242424] flex items-center justify-center flex-shrink-0">
               {isImage ? (
-                <ImageIcon size={18} className="text-[#58a6ff]" />
+                <ImageIcon size={18} className="text-[#e5e5e5] dc-l-a" />
               ) : (
-                <FileText size={18} className="text-[#8b949e]" />
+                <FileText size={18} className="text-[#9a9a9a]" />
               )}
             </div>
             <div className="min-w-0">
-              <h3 className="text-sm font-medium text-[#c9d1d9] truncate">
+              <h3 className="text-sm font-medium text-[#d4d4d4] truncate">
                 {file.name}
               </h3>
-              <p className="text-xs text-[#8b949e]">
-                {(file.size / 1024).toFixed(1)} KB • {file.type || "Unknown"}
+              <p className="text-xs text-[#9a9a9a]">
+                {(file.size / 1024).toFixed(1)} KB • {file.type || t("composer.unknownType")}
               </p>
             </div>
           </div>
@@ -238,8 +351,8 @@ function FilePreviewModal({
             onClick={onClose}
             className="
               p-1.5 rounded-md
-              text-[#8b949e] hover:text-[#c9d1d9]
-              hover:bg-[#21262d]
+              text-[#9a9a9a] hover:text-[#d4d4d4]
+              hover:bg-[#242424]
               transition
             "
           >
@@ -252,8 +365,8 @@ function FilePreviewModal({
           {/* eslint-disable @next/next/no-img-element -- image previews are rendered from local data URLs, not next/image */}
           {isLoading ? (
             <div className="flex items-center justify-center py-12">
-              <Loader2 size={24} className="animate-spin text-[#1f6feb]" />
-              <span className="ml-3 text-[#8b949e]">Loading preview...</span>
+              <Loader2 size={24} className="animate-spin text-[#d4d4d4] dc-l-a" />
+              <span className="ml-3 text-[#9a9a9a]">{t("composer.loadingPreview")}</span>
             </div>
           ) : isImage && content.startsWith('data:image') ? (
             <img
@@ -263,22 +376,22 @@ function FilePreviewModal({
             />
           ) : (
             <div className="
-              bg-[#161b22] rounded-md p-4
-              font-mono text-xs text-[#c9d1d9]
+              bg-[#121212] rounded-md p-4
+              font-mono text-xs text-[#d4d4d4]
               whitespace-pre-wrap break-words
               max-h-[60vh] overflow-y-auto
-              border border-[#30363d]
+              border border-[#333333]
             ">
-              {content || "No content to preview"}
+              {content || t("composer.noContent")}
             </div>
           )}
           {/* eslint-enable @next/next/no-img-element */}
         </div>
 
         {/* Footer */}
-        <div className="px-6 py-3 border-t border-[#30363d] bg-[#161b22]">
-          <p className="text-xs text-[#8b949e]">
-            {isImage ? "🖼️ Image preview" : "📄 Text preview (first 5000 characters)"}
+        <div className="px-6 py-3 border-t border-[#333333] bg-[#121212]">
+          <p className="text-xs text-[#9a9a9a]">
+            {isImage ? t("composer.imagePreviewFooter") : t("composer.textPreviewFooter")}
           </p>
         </div>
       </div>
@@ -286,8 +399,9 @@ function FilePreviewModal({
   );
 }
 
-const ChatInput = forwardRef<{ setInput: (value: string) => void }, ChatInputProps>(
-  ({ onSend, onStop, isLoading = false, onFilePreview, onFileRemove, onWebSearchChange, needsScrollArrow = false, onScrollToBottom, freeLimitReached = false, onAddKey, onTakeGuide }, ref) => {
+const ChatInput = forwardRef<ChatInputHandle, ChatInputProps>(
+  ({ onSend, onStop, isLoading = false, onFilePreview, onFileRemove, onWebSearchChange, needsScrollArrow = false, onScrollToBottom, freeLimitReached = false, onAddKey, onTakeGuide, composerMode = "chat", onComposerModeChange, imageQuota = null, imageAspectRatio, onImageAspectRatioChange, imageFormat, onImageFormatChange, modelSelector }, ref) => {
+    const t = useT();
     const [plusMenuOpen, setPlusMenuOpen] = useState(false);
     const [plusMenuClosing, setPlusMenuClosing] = useState(false);
     const [message, setMessage] = useState("");
@@ -330,6 +444,21 @@ const ChatInput = forwardRef<{ setInput: (value: string) => void }, ChatInputPro
     });
     const [voiceLangOpen, setVoiceLangOpen] = useState(false);
     const [flipToRight, setFlipToRight] = useState(false);
+    const [detectedUrl, setDetectedUrl] = useState<string | null>(null);
+    const [linkPreviewData, setLinkPreviewData] = useState<LinkPreviewData | null>(null);
+  /**
+   * Set when the server's adult-content filter matched. Replaces the preview
+   * card entirely — deliberately, so that the "open link" and "check if this
+   * site is safe" affordances do not exist at all rather than merely being
+   * hidden. The link stays in the composer text so the user can decide what to
+   * do with it; nothing is auto-removed from their message.
+   */
+  const [linkPreviewBlocked, setLinkPreviewBlocked] = useState(false);
+  const blockedNoticeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+    const [linkPreviewLoading, setLinkPreviewLoading] = useState(false);
+    const [linkPreviewError, setLinkPreviewError] = useState<string | null>(null);
+    const linkPreviewAbortRef = useRef<AbortController | null>(null);
+    const linkPreviewTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
     const menuRef = useRef<HTMLDivElement>(null);
     const plusBtnRef = useRef<HTMLButtonElement>(null);
@@ -374,6 +503,34 @@ const ChatInput = forwardRef<{ setInput: (value: string) => void }, ChatInputPro
       textarea.style.height = `${Math.min(textarea.scrollHeight, maxHeight)}px`;
     }, [message]);
 
+    // ✅ Warm the news cache while the user is still typing.
+    //
+    // GDELT is slow (>8s measured) and heavily rate-limited, so the chat request
+    // cannot wait for it. Debouncing here means the slow fetch happens during
+    // the pause between composing and sending, and the chat route then reads a
+    // warm cache and gets dated headlines without spending any of its 2.5s
+    // search budget.
+    //
+    // Guarded tightly: web search must be on, the text must look like a news
+    // question, and one in-flight request is allowed at a time so holding down a
+    // key cannot fan out into a dozen fetches.
+    useEffect(() => {
+      if (!webSearch) return;
+      const text = message.trim();
+      if (text.length < 12) return;
+      if (!looksLikeNewsQuery(text)) return;
+
+      const timer = setTimeout(() => {
+        fetch(`/api/news?q=${encodeURIComponent(text.slice(0, 200))}`, {
+          headers: { "X-Client-Token": getAnonClientToken() },
+        }).catch(() => {
+          /* Prefetch is best-effort; the reply path degrades on its own. */
+        });
+      }, 900);
+
+      return () => clearTimeout(timer);
+    }, [message, webSearch]);
+
     useEffect(() => {
       if (!unavailableMessage) return;
       const timer = setTimeout(() => setUnavailableMessage(null), 2200);
@@ -399,6 +556,112 @@ const ChatInput = forwardRef<{ setInput: (value: string) => void }, ChatInputPro
       onWebSearchChange?.(webSearch);
     }, [webSearch, onWebSearchChange]);
 
+    // ✅ Detect URLs in the message and fetch link preview
+    useEffect(() => {
+      if (linkPreviewTimerRef.current) {
+        clearTimeout(linkPreviewTimerRef.current);
+      }
+      if (linkPreviewAbortRef.current) {
+        linkPreviewAbortRef.current.abort();
+        linkPreviewAbortRef.current = null;
+      }
+
+      const url = extractUrl(message);
+      if (!url) {
+        setDetectedUrl(null);
+        setLinkPreviewData(null);
+        setLinkPreviewError(null);
+        setLinkPreviewLoading(false);
+        // NOTE: linkPreviewBlocked is intentionally NOT cleared here. Removing
+        // a blocked URL from the draft re-enters this branch with no URL, and
+        // clearing it would kill the notice on the very same frame it was set.
+        // It clears on its own timer, or when an allowed link previews.
+        return;
+      }
+
+      setDetectedUrl(url);
+      setLinkPreviewLoading(true);
+      setLinkPreviewError(null);
+      // A newly pasted link supersedes any stale refusal notice straight away,
+      // so its preview can render immediately instead of waiting out the
+      // notice timer. If this link turns out to be blocked too, the notice is
+      // raised again below.
+      setLinkPreviewBlocked(false);
+      if (blockedNoticeTimerRef.current) {
+        clearTimeout(blockedNoticeTimerRef.current);
+        blockedNoticeTimerRef.current = null;
+      }
+
+      linkPreviewTimerRef.current = setTimeout(async () => {
+        const controller = new AbortController();
+        linkPreviewAbortRef.current = controller;
+
+        try {
+          const res = await fetch(`/api/link-preview?url=${encodeURIComponent(url)}`, {
+            signal: controller.signal,
+          });
+          if (!res.ok) {
+            const body = await res.json().catch(() => ({}));
+            throw new Error(body.error || `Failed to fetch preview (${res.status})`);
+          }
+          const data: LinkPreviewData = await res.json();
+
+          // Adult filter matched. Remove the URL from the draft as well as
+          // declining to preview it — the composer should not be left holding
+          // the link the app just refused to open. The notice is transient
+          // (auto-cleared below) so it cannot outlive the edit that caused it.
+          if (data.skipped) {
+            setLinkPreviewData(null);
+            setMessage((prev) => stripUrlFromText(prev, url));
+            setDetectedUrl(null);
+            setLinkPreviewBlocked(true);
+            setLinkPreviewError(null);
+            if (blockedNoticeTimerRef.current) {
+              clearTimeout(blockedNoticeTimerRef.current);
+            }
+            blockedNoticeTimerRef.current = setTimeout(
+              () => setLinkPreviewBlocked(false),
+              6000
+            );
+            return;
+          }
+
+          setLinkPreviewData(data);
+          setLinkPreviewBlocked(false);
+          setLinkPreviewError(null);
+        } catch (err) {
+          if (err instanceof DOMException && err.name === "AbortError") return;
+          setLinkPreviewData(null);
+          setLinkPreviewBlocked(false);
+          setLinkPreviewError(err instanceof Error ? err.message : "Failed to load preview");
+        } finally {
+          setLinkPreviewLoading(false);
+          linkPreviewAbortRef.current = null;
+        }
+      }, 400);
+
+      return () => {
+        if (linkPreviewTimerRef.current) {
+          clearTimeout(linkPreviewTimerRef.current);
+        }
+        // NOTE: blockedNoticeTimerRef is deliberately NOT cleared here. This
+        // effect re-runs on every keystroke, and stripping the blocked URL
+        // itself calls setMessage — so clearing it here killed the auto-dismiss
+        // on the same frame the notice was raised, leaving linkPreviewBlocked
+        // stuck true and suppressing every later preview. Its cleanup lives in
+        // a separate unmount-only effect instead.
+      };
+    }, [message]);
+
+    // Unmount-only cleanup for the refusal notice timer.
+    useEffect(() => {
+      return () => {
+        if (blockedNoticeTimerRef.current) {
+          clearTimeout(blockedNoticeTimerRef.current);
+        }
+      };
+    }, []);
+
     function sendMessage() {
       // ✅ Stop voice dictation when sending (and block late speech results)
       if (isListening) {
@@ -423,6 +686,11 @@ const ChatInput = forwardRef<{ setInput: (value: string) => void }, ChatInputPro
       setMessage("");
       setAttachedFiles([]);
       setImagePreviews([]);
+      setDetectedUrl(null);
+      setLinkPreviewData(null);
+      setLinkPreviewError(null);
+      setLinkPreviewBlocked(false);
+      setLinkPreviewLoading(false);
     }
 
     // ✅ Auto-send a queued draft the moment the current reply completes.
@@ -459,7 +727,7 @@ const ChatInput = forwardRef<{ setInput: (value: string) => void }, ChatInputPro
       const SpeechRecognitionCtor = getSpeechRecognitionCtor();
 
       if (!SpeechRecognitionCtor) {
-        setUnavailableMessage("Voice input isn't supported here (try Chrome or Edge)");
+        setUnavailableMessage(t("composer.voiceUnsupported"));
         return;
       }
 
@@ -513,8 +781,8 @@ const ChatInput = forwardRef<{ setInput: (value: string) => void }, ChatInputPro
           if (event.error === "not-allowed" || event.error === "service-not-allowed") {
             setUnavailableMessage(
               typeof window !== "undefined" && !window.isSecureContext
-                ? "Microphone is blocked because this page isn't running on https:// or localhost. Open the app on localhost to use voice input."
-                : "Microphone permission denied. Allow mic access in the address bar and try again."
+                ? t("composer.micInsecure")
+                : t("composer.micDenied")
             );
           }
           setIsListening(false);
@@ -582,7 +850,7 @@ const ChatInput = forwardRef<{ setInput: (value: string) => void }, ChatInputPro
       
       if (oversizedFiles.length > 0) {
         const names = oversizedFiles.map(f => f.name).join(', ');
-        setUnavailableMessage(`⚠️ ${names} exceeds 100MB limit`);
+        setUnavailableMessage(t("composer.fileTooLarge", { names }));
         event.target.value = "";
         return;
       }
@@ -651,7 +919,7 @@ const ChatInput = forwardRef<{ setInput: (value: string) => void }, ChatInputPro
       
       if (oversizedFiles.length > 0) {
         const names = oversizedFiles.map(f => f.name).join(', ');
-        setUnavailableMessage(`⚠️ ${names} exceeds 100MB limit`);
+        setUnavailableMessage(t("composer.fileTooLarge", { names }));
         return;
       }
 
@@ -696,15 +964,6 @@ const ChatInput = forwardRef<{ setInput: (value: string) => void }, ChatInputPro
       closePlusMenuRef.current = closePlusMenu;
     });
 
-    function togglePlusMenu() {
-      if (plusMenuOpen) {
-        closePlusMenu();
-      } else {
-        measureOpenSide();
-        setPlusMenuOpen(true);
-      }
-    }
-
     // Opens the "+" menu to the LEFT (above, right edge aligned to the icon).
     // When the menu's left edge would reach/overlap the docked sidebar, it
     // flips to the RIGHT side of the icon so it never clips under the sidebar.
@@ -741,6 +1000,29 @@ const ChatInput = forwardRef<{ setInput: (value: string) => void }, ChatInputPro
       // btnRight - menuWidth. Flip when that reaches the sidebar's right edge.
       const btnRight = rect.left + rect.width;
       setFlipToRight(btnRight - menuWidth <= sidebarWidth);
+    }
+
+    function togglePlusMenu() {
+      if (plusMenuOpen) {
+        closePlusMenu();
+      } else {
+        measureOpenSide();
+        setPlusMenuOpen(true);
+      }
+    }
+
+    function selectMode(mode: ComposerMode) {
+      // Picking the active entry turns the tool off, so the row doubles as the
+      // toggle rather than requiring the X on the label above the chatbar.
+      const next: ComposerMode = composerMode === mode ? "chat" : mode;
+      // Deep research is web search with more steps, so it cannot work with
+      // search switched off. Turning it on here is more helpful than silently
+      // sending a "deep" request that comes back with no sources.
+      if (next === "deepSearch" && !webSearch) {
+        setWebSearch(true);
+      }
+      onComposerModeChange?.(next);
+      closePlusMenu();
     }
 
     const useWide = (composerWidth ?? 768) > 1024;
@@ -827,16 +1109,60 @@ const ChatInput = forwardRef<{ setInput: (value: string) => void }, ChatInputPro
                   whitespace-nowrap
                   rounded-md
                   border
-                  border-[#30363d]
-                  bg-[#161b22]
+                  border-[#333333]
+                  bg-[#121212]
                   px-3
                   py-2
                   text-[12px]
-                  text-[#c9d1d9]
+                  text-[#d4d4d4]
                   shadow-xl
                 "
               >
                 {unavailableMessage}
+              </div>
+            )}
+
+            {/* Link Preview — floats just above the chatbar when a URL is detected */}
+            {/* Adult-content notice — transient, no link or safety affordances */}
+            {linkPreviewBlocked && (
+              <div
+                className="
+                  mb-2 flex items-start gap-2.5
+                  rounded-lg border border-[#f5f5f5]/25 bg-[#1a1a1a]
+                  px-3 py-2.5
+                "
+                role="status"
+              >
+                <ShieldOff
+                  size={15}
+                  className="mt-0.5 shrink-0 text-[#f5f5f5]"
+                  strokeWidth={1.8}
+                />
+                <div className="min-w-0">
+                  <p className="text-[12.5px] font-medium leading-snug text-[#f5f5f5]">
+                    {t("composer.linkBlockedTitle")}
+                  </p>
+                  <p className="mt-0.5 text-[11px] leading-relaxed text-[#9a9a9a]">
+                    {t("composer.linkBlockedDesc")}
+                  </p>
+                </div>
+              </div>
+            )}
+
+            {detectedUrl && !linkPreviewBlocked && (
+              <div className="mb-2">
+                <LinkPreview
+                  url={detectedUrl}
+                  data={linkPreviewData}
+                  loading={linkPreviewLoading}
+                  error={linkPreviewError}
+                  onClose={() => {
+                    setDetectedUrl(null);
+                    setLinkPreviewData(null);
+                    setLinkPreviewError(null);
+                    setLinkPreviewLoading(false);
+                  }}
+                />
               </div>
             )}
 
@@ -846,63 +1172,48 @@ const ChatInput = forwardRef<{ setInput: (value: string) => void }, ChatInputPro
                 className="
                   absolute inset-0 z-50
                   rounded-md
-                  border-2 border-dashed border-[#1f6feb]
-                  bg-[#1f6feb]/10
+                  border-2 border-dashed border-[#d4d4d4] dc-l-ad
+                  bg-[#3a3a3a]/10 dc-l-at
                   backdrop-blur-sm
                   flex items-center justify-center
                   pointer-events-none
                 "
               >
                 <div className="flex flex-col items-center gap-3">
-                  <Upload size={40} className="text-[#58a6ff]" />
-                  <p className="text-sm text-[#58a6ff] font-medium">
-                    Drop your files here
+                  <Upload size={40} className="text-[#e5e5e5] dc-l-a" />
+                  <p className="text-sm text-[#e5e5e5] dc-l-a font-medium">
+                    {t("composer.dropFiles")}
                   </p>
-                  <p className="text-xs text-[#8b949e]">
-                    Max 1GB per file
+                  <p className="text-xs text-[#9a9a9a]">
+                    {t("composer.maxFileSize")}
                   </p>
                 </div>
               </div>
             )}
 
-            <div
-              role="slider"
-              aria-label="Resize chat box width"
-              aria-valuemin={480}
-              aria-valuemax={1200}
-              aria-valuenow={composerWidth ?? 768}
-              onPointerDown={startResize}
-              onPointerMove={onResizeMove}
-              onPointerUp={endResize}
-              onPointerCancel={endResize}
-              className="absolute left-[-7px] top-1/2 z-40 hidden h-14 w-[14px] -translate-y-1/2 cursor-ew-resize items-center justify-center rounded-full transition hover:bg-white/[0.06] md:flex"
-            >
-              <span className="h-9 w-[3px] rounded-full bg-white/15 transition hover:bg-white/30" />
-            </div>
-
-{/* Free-limit notice — reached: sending is blocked in this chat */}
+            {/* Free-limit notice — reached: sending is blocked in this chat */}
               {freeLimitReached && (
-                <div className="mb-1.5 flex flex-wrap items-center gap-x-2 gap-y-1 rounded-md border border-amber-500/30 bg-[#1c1607] px-3 py-1.5 text-[11px] text-[#c9d1d9] shadow-[0_8px_24px_rgba(0,0,0,0.35)]">
-                  <span className="min-w-0 text-[#d4a017]">
-                    You&apos;ve used your 10 free replies for this chat. Start a new chat for a fresh set.
+                <div className="mb-1.5 flex flex-wrap items-center gap-x-2 gap-y-1 rounded-md border border-neutral-400/30 bg-[#1a1a1a] px-3 py-1.5 text-[11px] text-[#d4d4d4] shadow-[0_8px_24px_rgba(0, 0, 0, 0.35)]">
+                  <span className="min-w-0 text-[#8a8a8a]">
+                    {t("composer.freeLimitBanner")}
                   </span>
                   <div className="ml-auto flex items-center gap-2">
                     {onAddKey && (
                       <button
                         type="button"
                         onClick={onAddKey}
-                        className="font-medium text-[#58a6ff] hover:underline"
+                        className="font-medium text-[#e5e5e5] dc-l-a hover:underline"
                       >
-                        Add your key
+                        {t("model.addKey")}
                       </button>
                     )}
                     {onTakeGuide && (
                       <button
                         type="button"
                         onClick={onTakeGuide}
-                        className="font-medium text-[#c9d1d9] hover:underline"
+                        className="font-medium text-[#d4d4d4] hover:underline"
                       >
-                        Take the Guide
+                        {t("guide.take")}
                       </button>
                     )}
                   </div>
@@ -917,18 +1228,34 @@ const ChatInput = forwardRef<{ setInput: (value: string) => void }, ChatInputPro
 className="
                 dc-chat-box
                 rounded-2xl
-                sm:rounded-md
                 border
-                border-[#30363d]
-                bg-[#0d1117]
+                border-[#333333]
+                bg-[#0a0a0a]
                 px-3.5
                 py-2.5
-                shadow-[0_1px_3px_rgba(0,0,0,0.12)]
-                transition
-                focus-within:border-[#1f6feb]
+                shadow-[0_6px_24px_rgba(0, 0, 0, 0.28)]
+                transition-[border-color,box-shadow]
+                duration-200
+                focus-within:border-[#e5e5e5] dc-l-ad
+                focus-within:shadow-[0_6px_24px_rgba(0, 0, 0, 0.28),0_0_0_3px_rgba(103, 103, 103, 0.16)]
                 relative
               "
             >
+              <div
+                role="slider"
+                aria-label={t("composer.resize")}
+                aria-valuemin={480}
+                aria-valuemax={1200}
+                aria-valuenow={composerWidth ?? 768}
+                onPointerDown={startResize}
+                onPointerMove={onResizeMove}
+                onPointerUp={endResize}
+                onPointerCancel={endResize}
+                className="absolute left-[-7px] top-1/2 z-40 hidden h-14 w-[14px] -translate-y-1/2 cursor-ew-resize items-center justify-center rounded-full transition hover:bg-white/[0.06] md:flex"
+              >
+                <span className="h-9 w-[3px] rounded-full bg-white/15 transition hover:bg-white/30" />
+              </div>
+
               {/* Floating scroll-to-bottom arrow — centered above the box */}
               {needsScrollArrow && (
                 <button
@@ -948,20 +1275,20 @@ className="
                     justify-center
                     rounded-full
                     border
-                    border-[#30363d]
-                    bg-[#161b22]/90
-                    text-[#8b949e]
-                    shadow-[0_8px_30px_rgba(0,0,0,0.55)]
+                    border-[#333333]
+                    bg-[#121212]/90
+                    text-[#9a9a9a]
+                    shadow-[0_8px_30px_rgba(0, 0, 0, 0.55)]
                     backdrop-blur
                     ring-4
-                    ring-[#0d1117]/50
+                    ring-[#0a0a0a]/50
                     transition-all
                     hover:scale-105
-                    hover:border-[#484f58]
-                    hover:bg-[#21262d]
-                    hover:text-[#c9d1d9]
+                    hover:border-[#4d4d4d]
+                    hover:bg-[#242424]
+                    hover:text-[#d4d4d4]
                   "
-                  title="Scroll to latest"
+                  title={t("composer.scrollLatest")}
                 >
                   <ArrowDown size={18} />
                 </button>
@@ -969,22 +1296,89 @@ className="
 
               {/* Queued draft indicator — sends when the current reply finishes */}
               {queued && (
-                <div className="absolute -top-[56px] left-1/2 z-30 flex -translate-x-1/2 items-center gap-1.5 whitespace-nowrap rounded-full border border-[#30363d] bg-[#161b22]/95 px-3 py-1.5 text-[11px] font-medium text-[#c9d1d9] shadow-[0_12px_40px_rgba(0,0,0,0.6)] backdrop-blur">
-                  <Loader2 size={12} className="animate-spin text-[#1f6feb]" />
-                  Queued — sends when the current reply finishes
+                <div className="absolute -top-[56px] left-1/2 z-30 flex -translate-x-1/2 items-center gap-1.5 whitespace-nowrap rounded-full border border-[#333333] bg-[#121212]/95 px-3 py-1.5 text-[11px] font-medium text-[#d4d4d4] shadow-[0_12px_40px_rgba(0, 0, 0, 0.6)] backdrop-blur">
+                  <Loader2 size={12} className="animate-spin text-[#d4d4d4] dc-l-a" />
+                  {t("composer.queued")}
                 </div>
               )}
 
               {/* Listening indicator */}
               {isListening && (
-                <div className="absolute -top-3 right-3 z-20 flex items-center gap-1.5 rounded-full border border-[#f85149]/20 bg-[#161b22] px-2.5 py-1 shadow-lg animate-in fade-in zoom-in-95 duration-150">
+                <div className="absolute -top-3 right-3 z-20 flex items-center gap-1.5 rounded-full border border-[#f5f5f5]/20 bg-[#121212] px-2.5 py-1 shadow-lg animate-in fade-in zoom-in-95 duration-150">
                   <span className="relative flex h-2 w-2">
-                    <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-[#f85149] opacity-75" />
-                    <span className="relative inline-flex h-2 w-2 rounded-full bg-[#f85149]" />
+                    <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-[#3a3a3a] opacity-75" />
+                    <span className="relative inline-flex h-2 w-2 rounded-full bg-[#3a3a3a]" />
                   </span>
-                  <span className="text-[11px] text-[#ff7b72]">Listening…</span>
+                  <span className="text-[11px] text-[#e5e5e5]">{t("composer.listening")}</span>
                 </div>
               )}
+              {/* Active tool label — sits just above the chatbar so it is always
+                  obvious which mode the next send will use. Clicking the X
+                  returns the composer to a normal text reply. */}
+              {composerMode !== "chat" && (
+                <div className="flex flex-wrap items-center gap-2 px-2 pb-2">
+                  <button
+                    type="button"
+                    onClick={() => onComposerModeChange?.("chat")}
+                    title={t("composer.turnOff", { mode: t(MODE_LABEL_KEYS[composerMode]) })}
+                    className="flex items-center gap-1.5 rounded-full border border-[#d4d4d4]/60 dc-l-ad-soft bg-[#3a3a3a]/15 dc-l-at px-2.5 py-1 text-[11px] font-medium text-[#ffffff] dc-l-a transition hover:bg-[#3a3a3a]/25 dc-l-ath"
+                  >
+                    {composerMode === "image" ? (
+                      <ImageIcon size={12} strokeWidth={2} />
+                    ) : (
+                      <Search size={12} strokeWidth={2} />
+                    )}
+                    {t(MODE_LABEL_KEYS[composerMode])}
+                    <X size={11} strokeWidth={2.5} className="opacity-70" />
+                  </button>
+                  {composerMode === "image" && (
+                    <>
+                      <span className="text-[11px] text-[#7a7a7a]">
+                        {imageQuota === null
+                          ? t("composer.describeImage")
+                          : imageQuota.remaining > 0
+                            ? t("composer.quotaLeft", { remaining: imageQuota.remaining, limit: imageQuota.limit })
+                            : t("composer.quotaExhausted")}
+                      </span>
+                      {/* Shape and encoding for the NEXT generation. Both lists come
+                          from lib/imageOptions, so a value the model rejects cannot
+                          be offered in the first place. */}
+                      <div className="ml-auto flex items-center gap-1.5">
+                        <select
+                          aria-label={t("composer.aspectRatio")}
+                          value={parseAspectRatio(imageAspectRatio)}
+                          onChange={(e) =>
+                            onImageAspectRatioChange?.(parseAspectRatio(e.target.value))
+                          }
+                          className="h-7 rounded-md border border-[#333333] bg-[#121212] px-1.5 text-[11px] text-[#d4d4d4] outline-none transition hover:border-[#4d4d4d] focus:border-[#d4d4d4] dc-l-ad"
+                        >
+                          {IMAGE_ASPECT_RATIOS.map((ratio) => (
+                            <option key={ratio} value={ratio}>
+                              {ratio} · {ASPECT_RATIO_LABELS[ratio]}
+                            </option>
+                          ))}
+                        </select>
+                        <select
+                          aria-label={t("composer.imageFormat")}
+                          value={parseOutputFormat(imageFormat)}
+                          onChange={(e) =>
+                            onImageFormatChange?.(parseOutputFormat(e.target.value))
+                          }
+                          title={t("composer.jpegHint")}
+                          className="h-7 rounded-md border border-[#333333] bg-[#121212] px-1.5 text-[11px] text-[#d4d4d4] outline-none transition hover:border-[#4d4d4d] focus:border-[#d4d4d4] dc-l-ad"
+                        >
+                          {IMAGE_OUTPUT_FORMATS.map((format) => (
+                            <option key={format} value={format}>
+                              {OUTPUT_FORMAT_LABELS[format]}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                    </>
+                  )}
+                </div>
+              )}
+
               {/* File Attachments Preview with Thumbnails - Clickable */}
               {attachedFiles.length > 0 && (
                 <div className="flex flex-wrap gap-2 px-2 pb-2">
@@ -995,21 +1389,21 @@ className="
                     
                     // Get color for file type
                     const getFileColor = () => {
-                      if (['pdf'].includes(ext || '')) return 'bg-red-500/20 border-red-500/30';
-                      if (['png', 'jpg', 'jpeg', 'gif', 'svg', 'webp'].includes(ext || '')) return 'bg-blue-500/20 border-blue-500/30';
-                      if (['doc', 'docx'].includes(ext || '')) return 'bg-blue-500/20 border-blue-500/30';
-                      if (['xls', 'xlsx', 'csv'].includes(ext || '')) return 'bg-green-500/20 border-green-500/30';
-                      if (['js', 'jsx', 'ts', 'tsx', 'py', 'java', 'html', 'css', 'json'].includes(ext || '')) return 'bg-yellow-500/20 border-yellow-500/30';
+                      if (['pdf'].includes(ext || '')) return 'bg-neutral-400/20 border-neutral-400/30';
+                      if (['png', 'jpg', 'jpeg', 'gif', 'svg', 'webp'].includes(ext || '')) return 'bg-neutral-400/20 border-neutral-400/30';
+                      if (['doc', 'docx'].includes(ext || '')) return 'bg-neutral-400/20 border-neutral-400/30';
+                      if (['xls', 'xlsx', 'csv'].includes(ext || '')) return 'bg-neutral-400/20 border-neutral-400/30';
+                      if (['js', 'jsx', 'ts', 'tsx', 'py', 'java', 'html', 'css', 'json'].includes(ext || '')) return 'bg-neutral-400/20 border-neutral-400/30';
                       return 'bg-gray-500/20 border-gray-500/30';
                     };
                     
                     // Get text color for file type
                     const getTextColor = () => {
-                      if (['pdf'].includes(ext || '')) return 'text-red-400';
-                      if (['png', 'jpg', 'jpeg', 'gif', 'svg', 'webp'].includes(ext || '')) return 'text-blue-400';
-                      if (['doc', 'docx'].includes(ext || '')) return 'text-blue-500';
-                      if (['xls', 'xlsx', 'csv'].includes(ext || '')) return 'text-green-500';
-                      if (['js', 'jsx', 'ts', 'tsx', 'py', 'java', 'html', 'css', 'json'].includes(ext || '')) return 'text-yellow-500';
+                      if (['pdf'].includes(ext || '')) return 'text-neutral-400';
+                      if (['png', 'jpg', 'jpeg', 'gif', 'svg', 'webp'].includes(ext || '')) return 'text-neutral-400';
+                      if (['doc', 'docx'].includes(ext || '')) return 'text-neutral-400';
+                      if (['xls', 'xlsx', 'csv'].includes(ext || '')) return 'text-neutral-400';
+                      if (['js', 'jsx', 'ts', 'tsx', 'py', 'java', 'html', 'css', 'json'].includes(ext || '')) return 'text-neutral-400';
                       return 'text-gray-400';
                     };
                     
@@ -1020,12 +1414,12 @@ className="
                           flex items-center gap-2
                           ${getFileColor()}
                           border rounded-md px-2 py-1.5
-                          text-sm text-[#c9d1d9]
+                          text-sm text-[#d4d4d4]
                           max-w-[220px]
                           group
                           relative
                           cursor-pointer
-                          hover:border-[#6e7681]
+                          hover:border-[#7a7a7a]
                           hover:bg-opacity-30
                           transition-all
                         `}
@@ -1052,7 +1446,7 @@ className="
                           <span className="truncate block text-xs">
                             {file.name}
                           </span>
-                          <span className="text-[10px] text-[#8b949e]">
+                          <span className="text-[10px] text-[#9a9a9a]">
                             {formatFileSize(file.size)}
                           </span>
                         </div>
@@ -1064,12 +1458,12 @@ className="
                           }}
                           className="
                             ml-1 p-0.5 rounded
-                            hover:bg-[#30363d]
+                            hover:bg-[#333333]
                             transition
                             opacity-60 hover:opacity-100
                           "
                         >
-                          <X size={14} className="text-[#8b949e]" />
+                          <X size={14} className="text-[#9a9a9a]" />
                         </button>
                       </div>
                     );
@@ -1081,11 +1475,11 @@ className="
               {isReadingFiles && (
                 <div className="flex items-center gap-3 px-2 pb-2">
                   <div className="flex items-center gap-2">
-                    <Loader2 size={16} className="animate-spin text-[#1f6feb]" />
-                    <span className="text-xs text-[#8b949e]">Processing files...</span>
+                    <Loader2 size={16} className="animate-spin text-[#d4d4d4] dc-l-a" />
+                    <span className="text-xs text-[#9a9a9a]">{t("composer.processingFiles")}</span>
                   </div>
-                  <div className="flex-1 h-1 bg-[#21262d] rounded-full overflow-hidden">
-                    <div className="h-full w-2/3 bg-[#1f6feb] rounded-full animate-pulse" />
+                  <div className="flex-1 h-1 bg-[#242424] rounded-full overflow-hidden">
+                    <div className="h-full w-2/3 bg-[#3a3a3a] dc-l-ab rounded-full animate-pulse" />
                   </div>
                 </div>
               )}
@@ -1095,7 +1489,17 @@ className="
                 value={message}
                 onChange={handleMessageChange}
                 onKeyDown={handleKeyDown}
-                placeholder={attachedFiles.length > 0 ? "Ask about the attached file..." : "Ask anything..."}
+                placeholder={
+                  composerMode === "image"
+                    ? t("composer.placeholderImage")
+                    : composerMode === "deepSearch"
+                      ? t("composer.placeholderResearch")
+                      : composerMode === "document"
+                        ? t("composer.placeholderDocument")
+                        : attachedFiles.length > 0
+                          ? t("composer.placeholderFiles")
+                          : t("composer.placeholderDefault")
+                }
                 rows={1}
                 className="
                   block
@@ -1107,14 +1511,15 @@ className="
                   py-2
                   text-[15px]
                   leading-6
-                  text-[#c9d1d9]
+                  text-[#f5f5f5]
+                  caret-[#e5e5e5] dc-l-ac
                   outline-none
-                  placeholder:text-[#484f58]
+                  placeholder:text-[#7a7a7a]
                 "
               />
 
-              <div className="flex items-center">
-                <div className="relative">
+              <div className="flex items-center gap-2">
+                <div className="relative flex items-center gap-2">
                   <button
                     type="button"
                     ref={plusBtnRef}
@@ -1124,21 +1529,24 @@ className="
                       flex
                       h-9
                       w-9
+                      shrink-0
                       items-center
                       justify-center
-                      rounded-md
-                      transition
+                      rounded-full
+                      transition-all
+                      duration-150
+                      active:scale-90
                       ${
                         plusMenuOpen
-                          ? "bg-[#1f6feb]/15 text-[#58a6ff]"
-                          : "text-[#8b949e] hover:bg-[#21262d] hover:text-[#c9d1d9]"
+                          ? "bg-[#3a3a3a]/15 dc-l-at text-[#e5e5e5] dc-l-a"
+                          : "text-[#9a9a9a] hover:bg-[#242424] hover:text-[#d4d4d4]"
                       }
                     `}
-                    title="Add"
+                    title={t("composer.add")}
                   >
                     <Plus size={19} strokeWidth={1.7} />
                   </button>
-
+                  {modelSelector}
                   {plusMenuOpen && (
                     <div
                       className={`
@@ -1159,10 +1567,10 @@ className="
                         gap-0.5
                         rounded-md
                         border
-                        border-[#30363d]
-                        bg-[#161b22]/95
+                        border-[#333333]
+                        bg-[#121212]/95
                         p-1.5
-                        shadow-[0_20px_50px_rgba(0,0,0,0.7)]
+                        shadow-[0_20px_50px_rgba(0, 0, 0, 0.7)]
                         ${
                           plusMenuClosing
                             ? "animate-out fade-out-0 zoom-out-95 duration-150 ease-in"
@@ -1174,12 +1582,92 @@ className="
                         type="button"
                         onClick={openFileExplorer}
                         className="dc-plus-item flex w-full items-center justify-between gap-2 rounded-md px-3 py-2 text-left transition"
-                        title="Add files or photos (Ctrl+U)"
+                        title={t("composer.addFilesHint")}
                       >
-                        <span className="text-[12.5px] font-medium">Add files</span>
+                        <span className="text-[12.5px] font-medium">{t("composer.addFiles")}</span>
                         <Paperclip size={15} className="dc-plus-icon shrink-0" />
                       </button>
 
+                      <div
+                        role="separator"
+                        aria-orientation="horizontal"
+                        className="my-0.5 h-px w-full bg-[#333333]"
+                      />
+
+                      {/* Tool modes. Mutually exclusive, so each row reads as a
+                          radio rather than a toggle; the active one is
+                          highlighted and also named above the chatbar. */}
+                      {(["image", "deepSearch", "document"] as const).map((mode) => (
+                        <button
+                          key={mode}
+                          type="button"
+                          role="menuitemradio"
+                          aria-checked={composerMode === mode}
+                          onClick={() => selectMode(mode)}
+                          className={`
+                            dc-plus-item
+                            flex
+                            w-full
+                            items-center
+                            justify-between
+                            gap-2
+                            rounded-md
+                            px-3
+                            py-2
+                            text-left
+                            transition
+                            ${
+                              composerMode === mode
+                                ? "bg-[#3a3a3a]/15 dc-l-at text-[#e5e5e5] dc-l-a hover:bg-[#3a3a3a]/25 dc-l-ath hover:text-[#ffffff] dc-l-a"
+                                : ""
+                            }
+                          `}
+                          title={
+                            mode === "image"
+                              ? composerMode === "image"
+                                ? t("composer.imageOn")
+                                : t("composer.imageOff")
+                              : mode === "deepSearch"
+                                ? composerMode === "deepSearch"
+                                  ? t("composer.deepSearchOn")
+                                  : t("composer.modeDeepSearch")
+                                : composerMode === "document"
+                                  ? t("composer.documentOn")
+                                  : t("composer.documentOff")
+                          }
+                        >
+                          <span className="text-[12.5px] font-medium">
+                            {t(MODE_LABEL_KEYS[mode])}
+                          </span>
+                          {mode === "image" ? (
+                            <ImageIcon
+                              size={15}
+                              className={`dc-plus-icon shrink-0 ${composerMode === mode ? "text-[#e5e5e5] dc-l-a" : ""}`}
+                            />
+                          ) : mode === "document" ? (
+                            <FileText
+                              size={15}
+                              className={`dc-plus-icon shrink-0 ${composerMode === mode ? "text-[#e5e5e5] dc-l-a" : ""}`}
+                            />
+                          ) : (
+                            <Search
+                              size={15}
+                              className={`dc-plus-icon shrink-0 ${composerMode === mode ? "text-[#e5e5e5] dc-l-a" : ""}`}
+                            />
+                          )}
+                        </button>
+                      ))}
+
+                      <div
+                        role="separator"
+                        aria-orientation="horizontal"
+                        className="my-0.5 h-px w-full bg-[#333333]"
+                      />
+
+                      {/* Hidden in deep-search mode: that mode IS web search with
+                          extra steps, so a separate on/off row next to it reads as
+                          a separate, conflicting setting. */}
+                      {composerMode !== "deepSearch" && (
                       <button
                         type="button"
                         onClick={() => {
@@ -1201,36 +1689,37 @@ className="
                           transition
                           ${
                             webSearch
-                              ? "bg-[#1f6feb]/15 text-[#58a6ff] hover:bg-[#1f6feb]/25 hover:text-[#79c0ff]"
+                              ? "bg-[#3a3a3a]/15 dc-l-at text-[#e5e5e5] dc-l-a hover:bg-[#3a3a3a]/25 dc-l-ath hover:text-[#ffffff] dc-l-a"
                               : ""
                           }
                         `}
                         title={
                           webSearch
-                            ? "Websites on - search the web in real time (click to turn off)"
-                            : "Websites off - search the web in real time (click to turn on)"
+                            ? t("composer.websitesOn")
+                            : t("composer.websitesOff")
                         }
                       >
                         <span className="text-[12.5px] font-medium">
-                          Websites {webSearch ? "(on)" : "(off)"}
+                          {webSearch ? t("composer.websitesOnLabel") : t("composer.websitesOffLabel")}
                         </span>
                         <Globe
                           size={15}
-                          className={`dc-plus-icon shrink-0 ${webSearch ? "text-[#58a6ff]" : ""}`}
+                          className={`dc-plus-icon shrink-0 ${webSearch ? "text-[#e5e5e5] dc-l-a" : ""}`}
                         />
                         {webSearch && (
-                          <span className="absolute right-8 top-1/2 h-1.5 w-1.5 -translate-y-1/2 rounded-full bg-[#58a6ff]" />
+                          <span className="absolute right-8 top-1/2 h-1.5 w-1.5 -translate-y-1/2 rounded-full bg-[#3a3a3a] dc-l-ab" />
                         )}
                       </button>
+                      )}
 
                       <button
                         type="button"
                         onClick={() => setVoiceLangOpen((o) => !o)}
                         className="dc-plus-item flex w-full items-center justify-between gap-2 rounded-md px-3 py-2 text-left transition"
-                        title="Set language for voice input"
+                        title={t("composer.voiceLanguage")}
                       >
                         <span className="text-[12.5px] font-medium">
-                          Voice language
+                          {t("composer.voiceLanguageLabel")}
                         </span>
                         <span className="flex items-center gap-1.5">
                           <span className="dc-plus-icon text-[11px]">{speechLang}</span>
@@ -1238,7 +1727,7 @@ className="
                         </span>
                       </button>
                       {voiceLangOpen && (
-                        <div className="max-h-[160px] overflow-y-auto rounded-md border border-[#30363d] bg-[#21262d] p-1">
+                        <div className="max-h-[160px] overflow-y-auto rounded-md border border-[#333333] bg-[#242424] p-1">
                           {SPEECH_LANGUAGES.map((lang) => (
                             <button
                               key={lang}
@@ -1249,13 +1738,13 @@ className="
                               }}
                               className={`dc-plus-item relative flex w-full items-center justify-between rounded-md px-3 py-1.5 text-left transition ${
                                 speechLang === lang
-                                  ? "text-[#58a6ff]"
-                                  : "text-[#c9d1d9]"
+                                  ? "text-[#e5e5e5] dc-l-a"
+                                  : "text-[#d4d4d4]"
                               }`}
                             >
                               <span className="text-[12px]">{lang}</span>
                               {speechLang === lang && (
-                                <span className="h-1.5 w-1.5 rounded-full bg-[#58a6ff]" />
+                                <span className="h-1.5 w-1.5 rounded-full bg-[#3a3a3a] dc-l-ab" />
                               )}
                             </button>
                           ))}
@@ -1279,13 +1768,13 @@ className="
                     items-center
                     justify-center
                     rounded-md
-                    text-[#8b949e]
+                    text-[#9a9a9a]
                     transition
-                    hover:bg-[#21262d]
-                    hover:text-[#c9d1d9]
+                    hover:bg-[#242424]
+                    hover:text-[#d4d4d4]
                     md:flex
                   "
-                  title={useWide ? "Collapse to compact width" : "Expand to full width"}
+                  title={useWide ? t("composer.collapseWidth") : t("composer.expandWidth")}
                 >
                   {useWide ? (
                     <Minimize2 size={17} strokeWidth={1.7} />
@@ -1309,11 +1798,11 @@ className="
                     transition
                     ${
                       isListening
-                        ? "bg-[#f85149]/15 text-[#f85149] hover:bg-[#f85149]/25 hover:text-[#ff7b72]"
-                        : "text-[#8b949e] hover:bg-[#21262d] hover:text-[#c9d1d9]"
+                        ? "bg-[#3a3a3a]/15 text-[#f5f5f5] hover:bg-[#3a3a3a]/25 hover:text-[#e5e5e5]"
+                        : "text-[#9a9a9a] hover:bg-[#242424] hover:text-[#d4d4d4]"
                     }
                   `}
-                  title={isListening ? "Stop voice input" : "Voice input"}
+                  title={isListening ? t("composer.stopVoice") : t("composer.startVoice")}
                 >
                   <Mic
                     size={18}
@@ -1333,13 +1822,13 @@ className="
                       items-center
                       justify-center
                       rounded-full
-                      bg-[#f85149]
+                      bg-[#3a3a3a]
                       text-white
                       transition
-                      hover:bg-[#da3633]
+                      hover:bg-[#2f2f2f]
                       animate-pulse
                     "
-                    title="Stop generating"
+                    title={t("composer.stop")}
                   >
                     <div className="h-3.5 w-3.5 bg-white rounded-sm" />
                   </button>
@@ -1353,18 +1842,20 @@ className="
                       flex
                       h-9
                       w-9
+                      shrink-0
                       items-center
                       justify-center
                       rounded-full
-                      transition
+                      transition-all
+                      duration-150
 
                       ${
                         message.trim() || attachedFiles.length > 0
-                          ? "bg-[#8C8C8C] text-white hover:bg-[#a3a3a3]"
-                          : "bg-[#21262d] text-[#484f58]"
+                          ? "bg-[#3a3a3a] dc-l-ab text-white shadow-[0_2px_10px_rgba(103, 103, 103, 0.45)] hover:bg-[#4a4a4a] dc-l-abh active:scale-90 active:bg-[#4a4a4a] dc-l-ab"
+                          : "bg-[#242424] text-[#4d4d4d]"
                       }
                     `}
-                    title="Send"
+                    title={t("composer.send")}
                   >
                     <ArrowUp size={18} strokeWidth={2} />
                   </button>

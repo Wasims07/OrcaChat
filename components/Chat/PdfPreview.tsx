@@ -3,6 +3,7 @@
 import { useEffect, useRef, useState } from "react";
 import { ChevronLeft, ChevronRight, Loader2 } from "lucide-react";
 import type { PDFDocumentProxy, PDFDocumentLoadingTask } from "pdfjs-dist";
+import { useT } from "@/lib/i18n";
 
 // Lazily-loaded PDF.js renderer. The heavy pdfjs-dist module + worker are only
 // pulled in when a PDF preview is actually opened. Mimics Claude AI's preview:
@@ -27,6 +28,7 @@ async function ensurePdfjs() {
 }
 
 export default function PdfPreview({ file }: { file: File }) {
+  const t = useT();
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const hostRef = useRef<HTMLDivElement>(null);
   const docRef = useRef<PDFDocumentProxy | null>(null);
@@ -76,7 +78,7 @@ export default function PdfPreview({ file }: { file: File }) {
         const canvas = canvasRef.current;
         const ctx = canvas?.getContext("2d");
         if (!canvas || !ctx) {
-          if (!cancelled) setError("Canvas is not supported");
+          if (!cancelled) setError(t("pdf.canvasUnsupported"));
           return;
         }
 
@@ -87,18 +89,18 @@ export default function PdfPreview({ file }: { file: File }) {
         canvas.style.height = `${viewport.height}px`;
 
         if (renderTask) renderTask.cancel();
-        const t = pdfPage.render({
+        const paint = pdfPage.render({
           canvas,
           viewport: pdfPage.getViewport({ scale: (avail / base) * ratio }),
         });
-        renderTask = t;
-        await t.promise;
+        renderTask = paint;
+        await paint.promise;
       } catch (e) {
         const err = (e ?? {}) as { name?: string; message?: string };
         // RenderingCancelledException is expected when navigating pages quickly.
         if (err.name === "RenderingCancelledException" && cancelled) return;
         console.error("[PdfPreview] render failed:", e);
-        if (!cancelled) setError(err.message || "Failed to render PDF");
+        if (!cancelled) setError(err.message || t("pdf.renderFailed"));
       } finally {
         if (!cancelled) setReady(true);
       }
@@ -114,7 +116,7 @@ export default function PdfPreview({ file }: { file: File }) {
       cancelled = true;
       if (renderTask) renderTask.cancel();
     };
-  }, [file, page]);
+  }, [file, page, t]);
 
   useEffect(() => {
     return () => {
@@ -132,25 +134,25 @@ export default function PdfPreview({ file }: { file: File }) {
   return (
     <div className="flex h-full min-h-0 flex-col">
       {numPages > 1 && (
-        <div className="flex flex-shrink-0 items-center justify-center gap-2 border-b border-[#30363d] px-3 py-1.5">
+        <div className="flex flex-shrink-0 items-center justify-center gap-2 border-b border-[#333333] px-3 py-1.5">
           <button
             type="button"
             disabled={page <= 1}
             onClick={() => go(page - 1)}
-            className="rounded-md p-1 text-[#8b949e] hover:bg-[#21262d] hover:text-[#c9d1d9] disabled:opacity-30"
-            title="Previous page"
+            className="rounded-md p-1 text-[#9a9a9a] hover:bg-[#242424] hover:text-[#d4d4d4] disabled:opacity-30"
+            title={t("pdf.previous")}
           >
             <ChevronLeft size={15} />
           </button>
-          <span className="min-w-12 text-center text-[11px] text-[#8b949e]">
+          <span className="min-w-12 text-center text-[11px] text-[#9a9a9a]">
             {page} / {numPages}
           </span>
           <button
             type="button"
             disabled={page >= numPages}
             onClick={() => go(page + 1)}
-            className="rounded-md p-1 text-[#8b949e] hover:bg-[#21262d] hover:text-[#c9d1d9] disabled:opacity-30"
-            title="Next page"
+            className="rounded-md p-1 text-[#9a9a9a] hover:bg-[#242424] hover:text-[#d4d4d4] disabled:opacity-30"
+            title={t("pdf.next")}
           >
             <ChevronRight size={15} />
           </button>
@@ -159,18 +161,18 @@ export default function PdfPreview({ file }: { file: File }) {
 
       <div
         ref={hostRef}
-        className="chat-scrollbar flex min-h-0 flex-1 items-center justify-center overflow-auto bg-[#161b22] p-6"
+        className="chat-scrollbar flex min-h-0 flex-1 items-center justify-center overflow-auto bg-[#121212] p-6"
       >
         {error ? (
-          <div className="flex h-full items-center justify-center p-8 text-center text-sm text-[#f85149]">
+          <div className="flex h-full items-center justify-center p-8 text-center text-sm text-[#f5f5f5]">
             {error}
           </div>
         ) : (
           <div className="relative">
             {!ready && (
-              <div className="absolute inset-0 flex items-center justify-center gap-2 text-[#8b949e]">
-                <Loader2 size={16} className="animate-spin text-[#1f6feb]" />
-                <span>Loading PDF...</span>
+              <div className="absolute inset-0 flex items-center justify-center gap-2 text-[#9a9a9a]">
+                <Loader2 size={16} className="animate-spin text-[#d4d4d4] dc-l-a" />
+                <span>{t("common.loadingPdf")}</span>
               </div>
             )}
             <canvas

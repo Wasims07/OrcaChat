@@ -3,43 +3,45 @@
 import { useState, useRef, useEffect, useLayoutEffect, useCallback, useMemo, memo } from "react";
 import dynamic from "next/dynamic";
 import { Source } from "@/components/Chat/WebSearch/Sources";
+import CitationLine from "@/components/Chat/WebSearch/CitationLine";
 
 // ✅ Lazy load heavy components - ONLY load when needed
 const ChatInput = dynamic(
   () => import("@/components/Chat/ChatInput"),
-  { 
-    ssr: false, 
-    loading: () => <div className="h-[120px] animate-pulse bg-gray-800/20 rounded-xl" /> 
+  {
+    ssr: false,
+    loading: () => <div className="h-[120px] animate-pulse bg-gray-800/20 rounded-xl" />
   }
 );
+import type { ComposerMode } from "@/components/Chat/ChatInput";
+import { detectDocumentRequest } from "@/lib/documents/detect";
+import { isDocumentTypeId, type DocumentTypeId } from "@/lib/documents/catalog";
 
 const NewChat = dynamic(
   () => import("@/components/Chat/NewChat"),
   { ssr: false }
 );
 
-// ✅ Lazy load the PDF renderer (pdfjs-dist is heavy — fetched only when a PDF
-// preview is opened).
-const PdfPreview = dynamic(
-  () => import("@/components/Chat/PdfPreview"),
-  {
-    ssr: false,
-    loading: () => (
-      <div className="flex h-full items-center justify-center gap-2 py-12 text-[#8b949e]">
-        <Loader2 size={16} className="animate-spin text-[#1f6feb]" />
-        <span>Loading PDF viewer...</span>
-      </div>
-    ),
-  }
+const SelectionToolbar = dynamic(
+  () => import("@/components/Chat/SelectionToolbar"),
+  { ssr: false }
 );
 
 const MarkdownRenderer = dynamic(
   () => import("@/components/Chat/Renderers/MarkdownRenderer"),
+
   { 
     ssr: false,
-    loading: () => <div className="animate-pulse text-gray-400">Loading content...</div>
+    loading: () => <MarkdownLoading />
   }
 );
+
+// Named component rather than an inline arrow so `useT` is legal here — the
+// dynamic import mounts it exactly like any other component.
+function MarkdownLoading() {
+  const t = useT();
+  return <div className="animate-pulse text-gray-400">{t("common.loadingContent")}</div>;
+}
 
 // ✅ Lightweight icons - import only what you need
 import { 
@@ -50,15 +52,10 @@ import {
   RotateCcw, 
   Loader2, 
   AlertCircle,
-  FileText,
   File,
   Download,
   Globe,
-  ExternalLink,
   Paperclip,
-  X,
-  ChevronLeft,
-  ChevronRight,
 } from "lucide-react";
 
 import {
@@ -68,34 +65,102 @@ import {
   getChatSession,
   markChatOpened,
   ensureChatsLoaded,
+  type MessageImage,
 } from "@/lib/chatStorage";
 import ModelSelector from "@/components/Chat/ModelSelector";
-import ModelsManager from "@/components/Sidebar/ModelsManager";
-import Guide from "@/components/Sidebar/Guide";
+import DocumentCard from "@/components/Chat/DocumentCard";
+import StructuredDocumentRenderer from "@/components/Chat/StructuredDocumentRenderer";
+import GeneratedDocumentCard from "@/components/Chat/GeneratedDocumentCard";
+import PdfPreviewPanel from "@/components/Chat/PdfPreviewPanel";
+import { markdownToSpec } from "@/lib/documents/markdownToSpec";
+import { extractDocumentJson } from "@/lib/documents/parseDocumentJson";
+import SiteIcon from "@/components/UI/SiteIcon";
+import { stripDocumentBlocks } from "@/lib/documents/stripDocumentBlocks";
+import { renumberCitations } from "@/lib/citationLine";
+import { toGeneratedDocument, type GeneratedDocument } from "@/lib/documents/artifact";
+import type { DocumentFormat } from "@/lib/documents/download";
+
+// Sidebar panes rendered only when the user opens them — keep them out of the
+// initial bundle and fetch on demand.
+const ModelsManager = dynamic(
+  () => import("@/components/Sidebar/ModelsManager"),
+  { ssr: false }
+);
+const Guide = dynamic(
+  () => import("@/components/Sidebar/Guide"),
+  { ssr: false }
+);
+// The document preview pulls in the print-HTML writer and therefore `marked`.
+// Chat itself renders markdown through react-markdown, so a static import here
+// would add a second markdown parser to the initial bundle for everyone.
+const DocumentPreviewPanel = dynamic(
+  () => import("@/components/Chat/DocumentPreviewPanel"),
+  { ssr: false }
+);
+
+// Sports live-score card — fetched only when a sports-y query hits (kept out
+// of the initial bundle for everyone else).
+const SportsScoreCard = dynamic(
+  () => import("@/components/Chat/WebSearch/SportsScoreCard"),
+  { ssr: false }
+);
 import {
   getCustomModels,
   getStoredSelectedModel,
   storeSelectedModel,
-  isLocalModel,
-  describeProvider,
 } from "@/lib/modelStore";
-import { getTheme, THEME_UPDATED_EVENT } from "@/lib/profile";
+import { getTheme, resolveTheme, THEME_UPDATED_EVENT } from "@/lib/profile";
 import { ocrImageText } from "@/lib/imageOcr";
+import {
+  readStoredImageOptions,
+  writeStoredImageOptions,
+  parseAspectRatio,
+  parseOutputFormat,
+  type ImageAspectRatio,
+  type ImageOptions,
+  type ImageOutputFormat,
+} from "@/lib/imageOptions";
+import { getSportsMatch, looksLikeSportsQuery, type SportsMatch } from "@/lib/sports";
 import {
   consumeFreeTierChat,
   getFreeTierUsage,
 } from "@/lib/freeTier";
 import { getAnonClientToken } from "@/lib/clientToken";
+import { classifyFile } from "@/lib/filePreview";
+import { useT } from "@/lib/i18n";
 
-// Model id used to route through OpenRouter's shared free tier when the user
-// has not added their own model yet (auto router → free minimax/nemotron…).
-const FREE_TIER_MODEL = "openrouter/free";
+import { ORCA_AUTO_ID } from "@/lib/baseModels";
+
+// Default shared pool (Orca O = OpenRouter). The route fails over to Groq
+// automatically, so this is only the starting point. Keep in sync with
+// ORCA_AUTO_ID in lib/baseModels.ts — that is the value the server matches on.
+const FREE_TIER_MODEL = ORCA_AUTO_ID;
+
+/**
+ * What the single right-hand preview slot is showing.
+ *
+ * Exactly one of these exists at a time, which is what stops an uploaded file
+ * and a generated document from being previewed side by side. The bodies differ
+ * — an upload is rendered by file type, a generated document by the document
+ * preview — but they share the one slot and the one close button.
+ */
+type PreviewTarget =
+  | { kind: "file"; file: File }
+  | { kind: "sources"; sources: Source[] }
+  | {
+      kind: "document";
+      document: GeneratedDocument;
+      format: DocumentFormat;
+      name: string;
+    };
 
 type MainChatProps = {
   sidebarOpen: boolean;
   onOpenSidebar: () => void;
   onChatIdChange?: (chatId: string) => void;
   chatId?: string | null;
+  focusMessageId?: number | null;
+  onFocusMessageHandled?: () => void;
 };
 
 type AttachmentMeta = {
@@ -112,8 +177,16 @@ type Message = {
   attachments?: AttachmentMeta[];
   /** Reference websites linked to this assistant reply. */
   sources?: Source[];
+  /** Set when this reply is a generated image rather than a text response. */
+  image?: MessageImage;
+  /** Set when this reply is a generated document rather than a chat response. */
+  documentType?: string;
+  /** Persisted structured document spec for regeneration after temp purge. */
+  documentSpec?: any;
+  /** Persisted sources for reload fidelity. */
+  citedSources?: any[];
+  allSources?: any[];
 };
-
 // =========================================
 // Helper: Read File as Text
 // =========================================
@@ -163,7 +236,7 @@ const fileToBase64 = (file: File): Promise<string> => {
 // =========================================
 const MAX_FILE_CHARS = 12000;
 
-const extractFileText = async (file: File): Promise<string> => {
+const extractFileText = async (file: File, t: ReturnType<typeof useT>): Promise<string> => {
   const kind = classifyFile(file);
 
   if (kind === "image") {
@@ -184,7 +257,7 @@ const extractFileText = async (file: File): Promise<string> => {
         const data = await res.json();
         if (data.error) throw new Error(data.error);
         if (!data.text || !data.text.trim()) {
-          throw new Error(data.message || "The PDF contains no extractable text.");
+          throw new Error(data.message || t("chat.pdfNoText"));
         }
         return data.text;
       }
@@ -204,7 +277,7 @@ const extractFileText = async (file: File): Promise<string> => {
       const data = await res.json();
       if (data.error) throw new Error(data.error);
       if (!data.text || !data.text.trim()) {
-        throw new Error("No extractable text found in this file.");
+        throw new Error(t("chat.fileNoText"));
       }
       return data.text;
     } catch (error) {
@@ -216,737 +289,12 @@ const extractFileText = async (file: File): Promise<string> => {
   return await readFileAsText(file);
 };
 
-// =========================================
-// File Preview Panel (Right Side) - MEMOIZED
-// Renders each file type with a native viewer.
-// =========================================
-
-type FileKind =
-  | "pdf"
-  | "image"
-  | "video"
-  | "audio"
-  | "docx"
-  | "doc"
-  | "xlsx"
-  | "xls"
-  | "csv"
-  | "code"
-  | "text"
-  | "binary";
-
-function classifyFile(file: File): FileKind {
-  const mime = (file.type || "").toLowerCase();
-  const ext = file.name.split(".").pop()?.toLowerCase() || "";
-
-  if (mime === "application/pdf" || ext === "pdf") return "pdf";
-  if (mime.startsWith("image/")) return "image";
-  if (mime.startsWith("video/")) return "video";
-  if (mime.startsWith("audio/")) return "audio";
-  if (
-    mime ===
-      "application/vnd.openxmlformats-officedocument.wordprocessingml.document" ||
-    ext === "docx"
-  )
-    return "docx";
-  if (ext === "doc" || mime === "application/msword") return "doc";
-  if (
-    mime === "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" ||
-    ext === "xlsx"
-  )
-    return "xlsx";
-  if (ext === "xls" || mime === "application/vnd.ms-excel") return "xls";
-  if (mime === "text/csv" || ext === "csv") return "csv";
-  if (
-    ["js", "jsx", "ts", "tsx", "py", "java", "html", "css", "json", "xml", "go", "rs", "sql", "sh", "yml", "yaml"].includes(ext)
-  )
-    return "code";
-  if (mime.startsWith("text/") || ["txt", "md", "rtf", "log"].includes(ext))
-    return "text";
-  return "binary";
-}
-
-function formatFileSize(bytes: number): string {
-  if (bytes < 1024) return `${bytes} B`;
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
-  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
-}
-
-function getDomain(url: string): string {
-  try {
-    return new URL(url).hostname.replace("www.", "");
-  } catch {
-    return url;
-  }
-}
-
-function getFavicon(url: string): string | null {
-  try {
-    const parsed = new URL(url);
-    return `https://www.google.com/s2/favicons?domain=${parsed.hostname}&sz=64`;
-  } catch {
-    return null;
-  }
-}
-
-// Simple CSV parser (handles quoted fields)
-function parseCsv(text: string): string[][] {
-  const rows: string[][] = [];
-  let row: string[] = [];
-  let field = "";
-  let inQuotes = false;
-
-  for (let i = 0; i < text.length; i++) {
-    const c = text[i];
-    if (inQuotes) {
-      if (c === '"') {
-        if (text[i + 1] === '"') {
-          field += '"';
-          i++;
-        } else {
-          inQuotes = false;
-        }
-      } else {
-        field += c;
-      }
-    } else if (c === '"') {
-      inQuotes = true;
-    } else if (c === ",") {
-      row.push(field);
-      field = "";
-    } else if (c === "\n") {
-      row.push(field);
-      field = "";
-      rows.push(row);
-      row = [];
-    } else if (c !== "\r") {
-      field += c;
-    }
-  }
-  row.push(field);
-  if (row.length > 1 || row[0] !== "") rows.push(row);
-  return rows;
-}
-
-const FILE_META: Record<FileKind, { label: string; color: string }> = {
-  pdf: { label: "PDF document", color: "text-red-400" },
-  image: { label: "Image", color: "text-blue-400" },
-  video: { label: "Video", color: "text-purple-400" },
-  audio: { label: "Audio", color: "text-amber-400" },
-  docx: { label: "Word document", color: "text-blue-500" },
-  doc: { label: "Word document", color: "text-blue-500" },
-  xlsx: { label: "Excel spreadsheet", color: "text-green-500" },
-  xls: { label: "Excel spreadsheet", color: "text-green-500" },
-  csv: { label: "Spreadsheet (CSV)", color: "text-green-500" },
-  code: { label: "Code", color: "text-yellow-500" },
-  text: { label: "Text file", color: "text-gray-400" },
-  binary: { label: "File", color: "text-gray-400" },
-};
-
-// Favicon with graceful fallback to the Globe icon
-function SourceFavicon({ url, favicon }: { url: string; favicon?: string }) {
-  const [failed, setFailed] = useState(false);
-  const src = favicon || getFavicon(url);
-
-  if (!src || failed) {
-    return <Globe size={15} className="text-blue-400" />;
-  }
-
-  return (
-    // eslint-disable-next-line @next/next/no-img-element
-    <img
-      src={src}
-      alt=""
-      width={24}
-      height={24}
-      loading="lazy"
-      draggable={false}
-      onError={() => setFailed(true)}
-      className="h-6 w-6 rounded-md"
-    />
-  );
-}
-
-const FilePreviewPanel = memo(function FilePreviewPanel({
-  file,
-  sources,
-  onClose,
-  isOpen,
-}: {
-  file: File | null;
-  sources: Source[] | null;
-  onClose: () => void;
-  isOpen: boolean;
-}) {
-  const [docHtml, setDocHtml] = useState<string | null>(null);
-  const [textContent, setTextContent] = useState("");
-  const [csvRows, setCsvRows] = useState<string[][]>([]);
-  const [sheetNames, setSheetNames] = useState<string[]>([]);
-  const [activeSheet, setActiveSheet] = useState("");
-  const panelRef = useRef<HTMLDivElement>(null);
-  const [panelWidth, setPanelWidth] = useState<number>(() => {
-    if (typeof window === "undefined") return 440;
-    try {
-      const stored = localStorage.getItem("orcachat_preview_width");
-      const w = stored ? parseInt(stored, 10) : NaN;
-      return !Number.isNaN(w) ? Math.min(720, Math.max(280, w)) : 440;
-    } catch {
-      return 440;
-    }
-  });
-  const [collapsed, setCollapsed] = useState(false);
-  const panelResizeRef = useRef<{ startX: number; startW: number } | null>(
-    null
-  );
-  const [themeMode, setThemeMode] = useState<"dark" | "light">("dark");
-  const [isMobile, setIsMobile] = useState(false);
-
-  // Track phone width so the preview can render full-screen (no inline width)
-  useEffect(() => {
-    if (typeof window === "undefined") return;
-    const mq = window.matchMedia("(max-width: 767px)");
-    const update = () => setIsMobile(mq.matches);
-    update();
-    mq.addEventListener("change", update);
-    return () => mq.removeEventListener("change", update);
-  }, []);
-
-  // Keep the preview logo's color in sync with the active theme
-  useEffect(() => {
-    const sync = () => setThemeMode(getTheme());
-    sync();
-    window.addEventListener(THEME_UPDATED_EVENT, sync);
-    return () => window.removeEventListener(THEME_UPDATED_EVENT, sync);
-  }, []);
-
-  // Restore last used preview width is handled by the lazy panelWidth initializer
-  // (see useState above), so no effect is needed.
-
-  function startPanelResize(e: React.PointerEvent<HTMLDivElement>) {
-    e.preventDefault();
-    panelResizeRef.current = { startX: e.clientX, startW: panelWidth };
-    e.currentTarget.setPointerCapture(e.pointerId);
-  }
-
-  function onPanelResize(e: React.PointerEvent<HTMLDivElement>) {
-    const drag = panelResizeRef.current;
-    if (!drag) return;
-    const delta = drag.startX - e.clientX;
-    const max = Math.min(720, Math.floor((window.innerWidth || 0) * 0.75));
-    setPanelWidth(Math.min(max, Math.max(280, drag.startW + delta)));
-  }
-
-  function endPanelResize() {
-    if (!panelResizeRef.current) return;
-    panelResizeRef.current = null;
-    try {
-      localStorage.setItem("orcachat_preview_width", String(panelWidth));
-    } catch {}
-  }
-
-  // Close on Escape (no backdrop, so the chat page stays clickable)
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onClose();
-    };
-    document.addEventListener("keydown", onKey);
-    return () => document.removeEventListener("keydown", onKey);
-  }, [onClose]);
-  const [isLoading, setIsLoading] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-
-  // Object URL for native viewers + download. Derived synchronously from the
-  // file (created during render), with the previous URL revoked on change.
-  const objectUrl = useMemo(() => {
-    if (!file || !isOpen) return null;
-    return URL.createObjectURL(file);
-  }, [file, isOpen]);
-
-  // Revoke each object URL exactly once — when it is replaced or on unmount.
-  // Cleanup only (no state set), so there is no cascading-render concern.
-  useEffect(() => {
-    const current = objectUrl;
-    return () => {
-      if (current) URL.revokeObjectURL(current);
-    };
-  }, [objectUrl]);
-
-  // Read / convert content per file type. Resetting the preview state whenever
-  // a new file is opened is an intentional reset-on-prop-change, so the
-  // synchronous setState calls below are the correct pattern here.
-  /* eslint-disable react-hooks/set-state-in-effect */
-  useEffect(() => {
-    if (!file || !isOpen) return;
-    let cancelled = false;
-
-    const kind = classifyFile(file);
-    setError(null);
-    setIsLoading(true);
-    setDocHtml(null);
-    setTextContent("");
-    setCsvRows([]);
-    setSheetNames([]);
-    setActiveSheet("");
-
-    const readAsBase64 = (f: File): Promise<string> =>
-      new Promise((resolve, reject) => {
-        const reader = new FileReader();
-        reader.onload = () =>
-          resolve((reader.result as string).split(",")[1] || "");
-        reader.onerror = () => reject(new Error("Failed to read file"));
-        reader.readAsDataURL(f);
-      });
-
-    const readAsText = (f: File): Promise<string> =>
-      new Promise((resolve, reject) => {
-        const reader = new FileReader();
-        reader.onload = () => resolve(String(reader.result || ""));
-        reader.onerror = () => reject(new Error("Failed to read file"));
-        reader.readAsText(f, "utf-8");
-      });
-
-    const requestPreview = async (f: File, sheetIndex = 0) => {
-      const res = await fetch("/api/preview-file", {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          "X-Client-Token": getAnonClientToken(),
-        },
-        body: JSON.stringify({
-          fileName: f.name,
-          file: await readAsBase64(f),
-          sheetIndex,
-        }),
-      });
-      const data = await res.json();
-      if (cancelled) return;
-      if (data.error) throw new Error(data.error);
-      if (data.format === "html") {
-        setDocHtml(data.html);
-      } else if (data.format === "spreadsheet") {
-        setDocHtml(data.html);
-        setSheetNames(data.sheetNames || []);
-        setActiveSheet(data.activeSheet || "");
-      } else if (data.format === "unsupported") {
-        setError(data.message || "Preview is not available for this file type.");
-      }
-    };
-
-    (async () => {
-      try {
-        if (kind === "docx" || kind === "xlsx" || kind === "xls") {
-          await requestPreview(file);
-        } else if (kind === "csv") {
-          setCsvRows(parseCsv(await readAsText(file)));
-        } else if (kind === "code" || kind === "text") {
-          setTextContent(await readAsText(file));
-        }
-      } catch (e) {
-        if (!cancelled)
-          setError(e instanceof Error ? e.message : "Failed to generate preview");
-      } finally {
-        if (!cancelled) setIsLoading(false);
-      }
-    })();
-
-    return () => {
-      cancelled = true;
-    };
-  }, [file, isOpen]);
-  /* eslint-enable react-hooks/set-state-in-effect */
-
-  const switchSheet = useCallback(
-    async (index: number) => {
-      if (!file) return;
-      setIsLoading(true);
-      setError(null);
-      try {
-        const base64 = await new Promise<string>((resolve, reject) => {
-          const reader = new FileReader();
-          reader.onload = () =>
-            resolve((reader.result as string).split(",")[1] || "");
-          reader.onerror = () => reject(new Error("Failed to read file"));
-          reader.readAsDataURL(file);
-        });
-        const res = await fetch("/api/preview-file", {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            "X-Client-Token": getAnonClientToken(),
-          },
-          body: JSON.stringify({ fileName: file.name, file: base64, sheetIndex: index }),
-        });
-        const data = await res.json();
-        if (data.error) throw new Error(data.error);
-        if (data.html) setDocHtml(data.html);
-        setActiveSheet(data.activeSheet || "");
-      } catch (e) {
-        setError(e instanceof Error ? e.message : "Failed to load sheet");
-      } finally {
-        setIsLoading(false);
-      }
-    },
-    [file]
-  );
-
-  if (!isOpen) return null;
-
-  // Collapsed: tuck into a slim tab on the right edge so the chat stays visible
-  if (collapsed) {
-    return (
-      <button
-        type="button"
-        onClick={() => setCollapsed(false)}
-        className="fixed inset-y-0 right-0 z-50 flex w-11 flex-col items-center gap-3 border-l border-[#30363d] bg-[#161b22] py-4 text-[#8b949e] transition-colors hover:text-[#c9d1d9]"
-        title="Open preview"
-      >
-        <ChevronLeft size={18} />
-        <FileText size={16} className="shrink-0" />
-        <span className="text-[10px] font-medium uppercase tracking-widest [writing-mode:vertical-rl]">
-          Preview
-        </span>
-      </button>
-    );
-  }
-
-  const kind = file ? classifyFile(file) : "binary";
-  const meta = FILE_META[kind];
-  const lines = file ? textContent.split("\n") : [];
-
-  const renderSources = () => {
-    if (!sources) return null;
-    return (
-      <div className="flex h-full flex-col overflow-y-auto p-4">
-        <p className="px-1 pb-3 text-[11px] font-medium uppercase tracking-[0.08em] text-[#8b949e]">
-          The AI referenced {sources.length} website
-          {sources.length > 1 ? "s" : ""}
-        </p>
-        <div className="space-y-2">
-          {sources.map((source, i) => {
-            const domain = source.domain || getDomain(source.url);
-            return (
-              <a
-                key={`${source.url}-${i}`}
-                href={source.url}
-                target="_blank"
-                rel="noopener noreferrer"
-                className="group flex items-center gap-3 rounded-md border border-[#30363d] bg-[#161b22] px-3 py-2.5 transition-all hover:border-[#1f6feb] hover:bg-[#1c2128]"
-              >
-                <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-md border border-[#30363d] bg-[#21262d]">
-                  <SourceFavicon url={source.url} favicon={source.favicon} />
-                </div>
-                <div className="min-w-0 flex-1">
-                  <p className="truncate text-[13px] font-medium text-[#c9d1d9] group-hover:text-[#e6edf3]">
-                    {source.title || domain}
-                  </p>
-                  <p className="truncate text-[11px] text-[#8b949e]">{domain}</p>
-                  {source.snippet && (
-                    <p className="dc-source-snippet mt-1 line-clamp-3 text-[11px] leading-relaxed text-[#8b949e]">
-                      {source.snippet}
-                    </p>
-                  )}
-                </div>
-                <ExternalLink
-                  size={14}
-                  className="shrink-0 text-[#8b949e] transition group-hover:text-[#1f6feb]"
-                />
-              </a>
-            );
-          })}
-        </div>
-      </div>
-    );
-  };
-
-  const renderContent = () => {
-    if (sources && sources.length > 0) {
-      return renderSources();
-    }
-
-    if (!file) return null;
-
-    if (isLoading) {
-      return (
-        <div className="flex items-center justify-center py-12">
-          <Loader2 size={24} className="animate-spin text-[#1f6feb]" />
-          <span className="ml-3 text-[#8b949e]">Loading preview...</span>
-        </div>
-      );
-    }
-
-    if (error) {
-      return (
-        <div className="flex h-full flex-col items-center justify-center gap-3 p-8 text-center">
-          <AlertCircle size={36} className="text-[#8b949e]" />
-          <p className="text-sm text-[#8b949e]">{error}</p>
-        </div>
-      );
-    }
-
-    switch (kind) {
-      case "pdf":
-        return (
-          <PdfPreview file={file} />
-        );
-
-      case "image":
-        return (
-          <div className="grid h-full place-items-center overflow-auto p-4">
-            {/* eslint-disable-next-line @next/next/no-img-element */}
-            <img
-              src={objectUrl || undefined}
-              alt={file.name}
-              className="max-h-full max-w-full rounded-lg object-contain"
-            />
-          </div>
-        );
-
-      case "video":
-        return (
-          <div className="grid h-full place-items-center overflow-auto p-4">
-            <video
-              src={objectUrl || undefined}
-              controls
-              className="max-h-full max-w-full rounded-lg"
-            />
-          </div>
-        );
-
-      case "audio":
-        return (
-          <div className="grid h-full place-items-center p-4">
-            <div className="w-full max-w-md rounded-md border border-[#30363d] bg-[#161b22] p-6">
-              <audio src={objectUrl || undefined} controls className="w-full" />
-            </div>
-          </div>
-        );
-
-      case "docx":
-        return (
-          <div className="h-full overflow-auto bg-[#161b22]">
-            {/* Inner wrapper centered via auto margins; it can grow taller
-                than the panel so the whole document is always scrollable. */}
-            <div className="min-h-full w-fit min-w-full px-4 py-6 mx-auto">
-              {/* Render the converted .docx as a clean Word-style page */}
-              <div
-                className="doc-page w-full max-w-[820px] rounded-md bg-white p-8 text-[#1a1a1a] shadow-2xl"
-                dangerouslySetInnerHTML={{ __html: docHtml || "" }}
-              />
-            </div>
-          </div>
-        );
-
-      case "xlsx":
-      case "xls":
-        return (
-          <div className="flex h-full min-h-0 flex-col">
-            {sheetNames.length > 1 && (
-              <div className="flex items-center gap-1 border-b border-[#30363d] px-3 py-2">
-                {sheetNames.map((name, i) => (
-                  <button
-                    key={name}
-                    onClick={() => switchSheet(i)}
-                    className={`rounded-md px-2.5 py-1 text-[11px] transition ${
-                      activeSheet === name
-                        ? "bg-[#1f6feb]/15 text-[#1f6feb]"
-                        : "text-[#8b949e] hover:bg-[#21262d] hover:text-[#c9d1d9]"
-                    }`}
-                  >
-                    {name}
-                  </button>
-                ))}
-              </div>
-            )}
-            <div className="min-h-0 flex-1 overflow-auto p-4">
-              {/* sheet_to_html output (table with inline styles) */}
-              <div
-                className="inline-block max-w-full overflow-hidden rounded-lg shadow-xl"
-                dangerouslySetInnerHTML={{ __html: docHtml || "" }}
-              />
-            </div>
-          </div>
-        );
-
-      case "csv":
-        return (
-          <div className="min-h-0 flex-1 overflow-auto">
-            <table className="w-full border-collapse text-[12px]">
-              <tbody>
-                {csvRows.map((row, i) => (
-                  <tr
-                    key={i}
-                    className={
-                      i === 0 ? "bg-[#161b22]" : "odd:bg-transparent even:bg-[#161b22]"
-                    }
-                  >
-                    {row.map((cell, j) => (
-                      <td
-                        key={j}
-                        className={`max-w-[320px] truncate whitespace-nowrap border-b border-[#30363d] px-3 py-1.5 ${
-                          i === 0 ? "font-medium text-[#c9d1d9]" : "text-[#c9d1d9]"
-                        }`}
-                      >
-                        {cell}
-                      </td>
-                    ))}
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-        );
-
-      case "code":
-      case "text":
-        return (
-          <div className="h-full overflow-auto">
-            <pre className="min-h-full bg-[#161b22] p-4 font-mono text-[12px] leading-6 text-[#c9d1d9]">
-              {lines.map((line, i) => (
-                <div key={i} className="flex">
-                  <span className="w-10 shrink-0 select-none pr-4 text-right text-[#8b949e] tabular-nums">
-                    {i + 1}
-                  </span>
-                  <span className="flex-1 whitespace-pre-wrap break-words">
-                    {line || " "}
-                  </span>
-                </div>
-              ))}
-            </pre>
-          </div>
-        );
-
-      default:
-        return (
-          <div className="flex h-full flex-col items-center justify-center gap-4 p-8 text-center">
-            <File size={44} className="text-[#8b949e]" />
-            <div>
-              <p className="text-sm font-medium text-[#c9d1d9]">{file.name}</p>
-              <p className="mt-1 text-xs text-[#8b949e]">
-                {meta.label} • {formatFileSize(file.size)}
-              </p>
-              <p className="mt-3 text-xs text-[#8b949e]">
-                Preview isn&apos;t available for this file type. Download it to open
-                locally.
-              </p>
-            </div>
-          </div>
-        );
-    }
-  };
-
-  return (
-    <>
-      {/* No blocking backdrop - the chat page stays clickable/typeable */}
-      <aside
-        ref={panelRef}
-        className="
-          relative z-40 h-full shrink-0 flex flex-col
-          max-w-none w-full
-          bg-[#161b22] border-l border-[#30363d]
-          shadow-2xl
-          animate-in slide-in-from-right duration-300
-
-          max-md:fixed max-md:inset-0 max-md:z-50 max-md:w-auto max-md:max-w-none
-          md:max-w-[92vw] md:w-auto
-        "
-        style={{ width: isMobile ? undefined : panelWidth }}
-      >
-        {/* Resize handle on the left edge */}
-        <div
-          role="separator"
-          aria-orientation="vertical"
-          onPointerDown={startPanelResize}
-          onPointerMove={onPanelResize}
-          onPointerUp={endPanelResize}
-          onPointerCancel={endPanelResize}
-          className="absolute left-0 top-0 z-10 hidden h-full w-[8px] cursor-ew-resize transition-colors hover:bg-white/[0.05] md:block"
-          title="Drag to resize preview"
-        >
-          <span className="absolute left-[2.5px] top-1/2 h-10 w-[3px] -translate-y-1/2 rounded-full bg-white/15" />
-        </div>
-        {/* Header */}
-        <div className="flex flex-shrink-0 items-center justify-between border-b border-[#30363d] px-4 py-3">
-          <div className="flex min-w-0 items-center gap-3">
-            <div
-              className={`flex h-9 w-9 flex-shrink-0 items-center justify-center rounded-md bg-[#21262d] ${
-                sources ? "text-[#1f6feb]" : meta.color
-              }`}
-            >
-              {sources ? (
-                // eslint-disable-next-line @next/next/no-img-element
-                <img
-                  src="/orca-logo.png"
-                  alt=""
-                  aria-hidden="true"
-                  draggable={false}
-                  className="h-5 w-5 object-contain select-none"
-                  style={{
-                    filter:
-                      themeMode === "dark" ? "none" : "invert(1) brightness(0)",
-                  }}
-                />
-              ) : (
-                <FileText size={17} />
-              )}
-            </div>
-            <div className="min-w-0">
-              <h3 className="truncate text-sm font-medium text-[#c9d1d9]">
-                {file ? file.name : "Reference websites"}
-              </h3>
-              <p className="text-xs text-[#8b949e]">
-                {file
-                  ? `${meta.label} • ${formatFileSize(file.size)}`
-                  : `${sources?.length || 0} sources`}
-              </p>
-            </div>
-          </div>
-          <div className="flex items-center gap-1">
-            <button
-              type="button"
-              onClick={() => setCollapsed(true)}
-              className="dc-preview-btn hidden rounded-md p-1.5 text-[#8b949e] transition hover:bg-[#21262d] hover:text-[#c9d1d9] md:inline-flex"
-              title="Collapse preview to the side"
-            >
-              <ChevronRight size={18} />
-            </button>
-            <button
-              onClick={onClose}
-              className="dc-preview-btn rounded-md p-1.5 text-[#8b949e] transition hover:bg-[#21262d] hover:text-[#c9d1d9]"
-            >
-              <X size={18} />
-            </button>
-          </div>
-        </div>
-
-        {/* Content */}
-        <div className="min-h-0 flex-1 overflow-hidden">{renderContent()}</div>
-
-        {/* Footer */}
-        <div className="flex flex-shrink-0 items-center justify-end border-t border-[#30363d] bg-[#161b22] px-4 py-2.5">
-          {file ? (
-            <a
-              href={objectUrl || undefined}
-              download={file.name}
-              className="flex items-center gap-1.5 rounded-md bg-[#21262d] px-3 py-1.5 text-xs font-medium text-[#c9d1d9] transition hover:bg-[#30363d] hover:text-[#e6edf3]"
-            >
-              <Download size={13} />
-              Download
-            </a>
-          ) : (
-            <span className="text-xs text-[#8b949e]">
-              Opens in a new tab
-            </span>
-          )}
-        </div>
-      </aside>
-    </>
-  );
-});
 
 // =========================================
 // Copy Button Component - MEMOIZED
 // =========================================
 const CopyButton = memo(function CopyButton({ content }: { content: string }) {
+  const t = useT();
   const [copied, setCopied] = useState(false);
 
   const handleCopy = async () => {
@@ -971,10 +319,11 @@ const CopyButton = memo(function CopyButton({ content }: { content: string }) {
     <button
       type="button"
       onClick={handleCopy}
-      className="flex h-7 w-7 items-center justify-center rounded-md text-[#8b949e] transition hover:bg-[#21262d] hover:text-[#c9d1d9]"
+      title={t("message.copy")}
+      className="dc-msg-action"
     >
       {copied ? (
-        <Check size={14} className="text-[#3fb950]" />
+        <Check size={14} className="text-[#d4d4d4] dc-l-a" />
       ) : (
         <Copy size={14} strokeWidth={1.7} />
       )}
@@ -997,7 +346,7 @@ const ActionButton = memo(function ActionButton({
   return (
     <button
       onClick={onClick}
-      className="flex h-7 w-7 items-center justify-center rounded-md text-[#8b949e] transition hover:bg-[#21262d] hover:text-[#c9d1d9]"
+      className="dc-msg-action"
       title={title}
     >
       {icon}
@@ -1017,6 +366,7 @@ const EditMessage = memo(function EditMessage({
   onCancel: () => void;
   onSave: (content: string) => void;
 }) {
+  const t = useT();
   const [value, setValue] = useState(initialValue);
 
   return (
@@ -1026,23 +376,23 @@ const EditMessage = memo(function EditMessage({
         value={value}
         onChange={(e) => setValue(e.target.value)}
         onKeyDown={(e) => e.key === "Escape" && onCancel()}
-        className="min-h-[100px] w-full resize-none rounded-md border border-[#30363d] bg-[#161b22] px-4 py-3 text-[15px] leading-6 text-[#c9d1d9] outline-none focus:border-[#1f6feb]"
+        className="min-h-[100px] w-full resize-none rounded-md border border-[#333333] bg-[#121212] px-4 py-3 text-[15px] leading-6 text-[#d4d4d4] outline-none focus:border-[#d4d4d4] dc-l-ad"
       />
       <div className="mt-2 flex justify-end gap-2">
         <button
           type="button"
           onClick={onCancel}
-          className="rounded-md border border-[#30363d] px-3 py-1.5 text-xs text-[#8b949e] transition hover:bg-[#21262d] hover:text-[#c9d1d9]"
+          className="rounded-md border border-[#333333] px-3 py-1.5 text-xs text-[#9a9a9a] transition hover:bg-[#242424] hover:text-[#d4d4d4]"
         >
-          Cancel
+          {t("common.cancel")}
         </button>
         <button
           type="button"
           onClick={() => onSave(value)}
           disabled={!value.trim()}
-          className="rounded-md bg-[#238636] px-3 py-1.5 text-xs font-medium text-white transition hover:bg-[#2ea043] disabled:opacity-40"
+          className="rounded-md bg-[#3a3a3a] dc-l-ab px-3 py-1.5 text-xs font-medium text-white transition hover:bg-[#4a4a4a] dc-l-abh disabled:opacity-40"
         >
-          Save
+          {t("common.save")}
         </button>
       </div>
     </div>
@@ -1052,6 +402,73 @@ const EditMessage = memo(function EditMessage({
 // =========================================
 // Message Bubble Component - MEMOIZED
 // =========================================
+function formatImageBytes(bytes: number): string {
+  if (!bytes) return "";
+  if (bytes < 1024 * 1024) return `${Math.max(1, Math.round(bytes / 1024))} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+// Renders a generated image inline in the conversation, the way a chat
+// assistant shows an image reply. Bytes are stored with the message as a data
+// URL (the provider's own link is signed and expires), so there is no second
+// network request and nothing to break later.
+function GeneratedImage({ image }: { image: MessageImage }) {
+  const t = useT();
+  const [status, setStatus] = useState<"loading" | "ready" | "failed">("loading");
+
+  const handleDownload = useCallback(() => {
+    const ext = image.dataUrl.startsWith("data:image/png") ? "png" : "jpg";
+    const a = document.createElement("a");
+    a.href = image.dataUrl;
+    a.download = `orcachat-${Date.now()}.${ext}`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+  }, [image.dataUrl]);
+
+  return (
+    <div className="flex flex-col gap-2">
+      {status === "failed" ? (
+        <div className="rounded-md border border-[#333333] bg-[#121212] px-3 py-6 text-center text-[13px] text-[#9a9a9a]">
+          {t("message.imageFailed")}
+        </div>
+      ) : (
+        <div className="relative overflow-hidden rounded-md border border-[#333333] bg-[#121212]">
+          {/* eslint-disable-next-line @next/next/no-img-element -- data URL held in the message; next/image would only re-encode it */}
+          <img
+            src={image.dataUrl}
+            alt={image.prompt}
+            onLoad={() => setStatus("ready")}
+            onError={() => setStatus("failed")}
+            className={`w-full transition-opacity duration-300 ${status === "ready" ? "opacity-100" : "opacity-0"}`}
+          />
+          {status === "loading" && (
+            <div className="absolute inset-0 flex items-center justify-center">
+              <Loader2 size={18} className="animate-spin text-[#9a9a9a]" />
+            </div>
+          )}
+        </div>
+      )}
+
+      <div className="flex items-center justify-between gap-2">
+        <span className="truncate text-[11px] text-[#7a7a7a]">
+          {image.aspectRatio}
+          {formatImageBytes(image.bytes) && ` · ${formatImageBytes(image.bytes)}`}
+        </span>
+        <button
+          type="button"
+          onClick={handleDownload}
+          className="flex h-7 shrink-0 items-center gap-1.5 rounded-md border border-[#333333] px-2 text-[11px] font-mono text-[#9a9a9a] transition hover:bg-[#242424] hover:text-[#d4d4d4]"
+          title={t("message.downloadImage")}
+        >
+          <Download size={13} />
+          {t("common.download")}
+        </button>
+      </div>
+    </div>
+  );
+}
+
 const MessageBubble = memo(function MessageBubble({
   message,
   editing,
@@ -1061,10 +478,20 @@ const MessageBubble = memo(function MessageBubble({
   onRegenerate,
   isLoading,
   isIncomplete,
+  loadingLabel,
   onContinue,
-  hasSources,
+hasSources,
   onShowSources,
   onOpenAttachment,
+  suggestions,
+  onSuggestion,
+  onPreviewDocument,
+  onPreviewStructured,
+  openPreviewId,
+  onPersistSpec,
+  initialSpec,
+  sources,
+  userMessage,
 }: {
   message: Message;
   editing: boolean;
@@ -1074,16 +501,33 @@ const MessageBubble = memo(function MessageBubble({
   onRegenerate?: () => void;
   isLoading?: boolean;
   isIncomplete?: boolean;
+  loadingLabel?: string;
   onContinue?: () => void;
   hasSources?: boolean;
   onShowSources?: () => void;
   onOpenAttachment?: (index: number) => void;
+  suggestions?: string[];
+  onSuggestion?: (question: string) => void;
+  onPreviewDocument?: (document: GeneratedDocument, format: DocumentFormat, name: string) => void;
+  onPreviewStructured?: (d: { id: string; title: string; format: "pdf" | "docx" }) => void;
+  openPreviewId?: string;
+  onPersistSpec?: (spec: any) => void;
+  initialSpec?: any;
+/** References the model cited, rendered as the trailing "Sources:" line. */
+  sources?: Source[];
+  userMessage?: string;
 }) {
+  const t = useT();
   const isUser = message.role === "user";
   const isStreaming = isLoading && message.content === "";
+  const [manualDoc, setManualDoc] = useState<any>(null);
+  const [manualPreview, setManualPreview] = useState(false);
 
   return (
-    <div className={`flex w-full ${isUser ? "justify-end" : "justify-start"}`}>
+    <div
+      data-msg-id={message.id}
+      className={`flex w-full ${isUser ? "justify-end" : "justify-start"}`}
+    >
       {isUser ? (
         <div className="flex max-w-[85%] flex-col items-end">
           {editing ? (
@@ -1094,7 +538,10 @@ const MessageBubble = memo(function MessageBubble({
             />
           ) : (
             <>
-              <div className="dc-user-bubble rounded-md rounded-br-md border border-[#30363d] bg-[#21262d] px-5 py-3.5 text-[15px] leading-7 text-[#c9d1d9] whitespace-pre-wrap">
+              <div
+                data-selectable-msg=""
+                className="dc-user-bubble whitespace-pre-wrap rounded-md rounded-br-md border border-[#333333] bg-[#242424] px-5 py-3.5 text-[15px] leading-7 text-[#d4d4d4] [text-wrap:pretty]"
+              >
                 {message.content}
               </div>
               {message.attachments && message.attachments.length > 0 && (
@@ -1105,20 +552,20 @@ const MessageBubble = memo(function MessageBubble({
                       type="button"
                       onClick={() => onOpenAttachment?.(i)}
                       disabled={!onOpenAttachment}
-                      className={`flex h-8 max-w-[220px] items-center gap-1.5 rounded-md border border-[#30363d] bg-[#161b22] px-2.5 text-[12px] text-[#c9d1d9] ${
+                      className={`flex h-8 max-w-[220px] items-center gap-1.5 rounded-md border border-[#333333] bg-[#121212] px-2.5 text-[12px] text-[#d4d4d4] ${
                         onOpenAttachment
-                          ? "transition hover:border-[#1f6feb] hover:bg-[#1c2128] hover:text-[#e6edf3]"
+                          ? "transition hover:border-[#d4d4d4] dc-l-adh hover:bg-[#1a1a1a] hover:text-[#f5f5f5]"
                           : "cursor-default"
                       }`}
                       title={
                         onOpenAttachment
-                          ? `Preview ${att.name}`
+                          ? t("message.previewAttachment", { name: att.name })
                           : `${att.name} (${(att.size / 1024).toFixed(1)} KB)`
                       }
                     >
-                      <Paperclip size={12} className="shrink-0 text-[#8b949e]" />
+                      <Paperclip size={12} className="shrink-0 text-[#9a9a9a]" />
                       <span className="truncate">{att.name}</span>
-                      <span className="shrink-0 text-[10px] text-[#8b949e]">
+                      <span className="shrink-0 text-[10px] text-[#9a9a9a]">
                         {(att.size / 1024).toFixed(1)} KB
                       </span>
                     </button>
@@ -1130,7 +577,8 @@ const MessageBubble = memo(function MessageBubble({
                 <button
                   type="button"
                   onClick={onEdit}
-                  className="flex h-7 w-7 items-center justify-center rounded-md text-[#8b949e] transition hover:bg-[#21262d] hover:text-[#c9d1d9]"
+                  title={t("message.edit")}
+                  className="dc-msg-action"
                 >
                   <Pencil size={14} strokeWidth={1.7} />
                 </button>
@@ -1139,37 +587,84 @@ const MessageBubble = memo(function MessageBubble({
           )}
         </div>
       ) : (
-        <div className="flex min-w-0 max-w-[85%] gap-3">
-          <div className="min-w-0 flex-1">
+        <div className="flex min-w-0 w-full max-w-[85%] flex-col">
+          <div className="min-w-0">
             {isStreaming ? (
-              <div className="flex items-center gap-2 text-[#8b949e] py-1">
+              <div className="flex items-center gap-2 py-1 text-[#9a9a9a]">
                 <Loader2 size={14} className="animate-spin" />
-                <span className="text-sm font-mono">Thinking...</span>
+                <span className="font-mono text-[13px]">{loadingLabel || t("message.thinking")}</span>
               </div>
+            ) : message.image ? (
+              <GeneratedImage image={message.image} />
             ) : (
-              <div className="min-w-0 whitespace-pre-wrap">
-                <MarkdownRenderer content={message.content} />
+              <div data-selectable-msg="" className="min-w-0">
+                <MarkdownRenderer content={renumberCitations(stripDocumentBlocks(message.content, { streaming: Boolean(isStreaming) }).visibleText || (isStreaming ? "" : message.content), sources || []).text} />
+                {/* Attribution sits inside the selectable bubble but outside the
+                    markdown, so copying the answer takes the prose and not the
+                    reference line. */}
+                <CitationLine content={message.content} sources={sources ?? []} />
+                {process.env.NEXT_PUBLIC_STRUCTURED_DOCS === "true" && !isUser && (
+                  <StructuredDocumentRenderer messageId={String(message.id)} content={message.content} isStreaming={Boolean(isStreaming)} userMessage={userMessage} onPreview={onPreviewStructured} openPreviewId={openPreviewId} onPersistSpec={onPersistSpec} initialSpec={initialSpec} />
+                )}
               </div>
             )}
-            <div className="mt-2 flex items-center gap-1">
+            <div className="mt-3 flex items-center gap-1">
               <CopyButton content={message.content} />
               <ActionButton
                 icon={<RotateCcw size={13} />}
-                title="Regenerate"
+                title={t("message.regenerate")}
                 onClick={onRegenerate}
               />
+
               {hasSources && onShowSources && (
                 <button
                   type="button"
                   onClick={onShowSources}
-                  className="flex h-7 items-center gap-1.5 rounded-md border border-[#30363d] px-2 text-[11px] font-mono text-[#8b949e] transition hover:bg-[#21262d] hover:text-[#c9d1d9]"
-                  title="View reference websites"
+                  className="flex h-7 items-center gap-1.5 rounded-md border border-[#333333] px-2 text-[11px] font-mono text-[#9a9a9a] transition hover:bg-[#242424] hover:text-[#d4d4d4]"
+                  title={t("message.websites")}
                 >
-                  <Globe size={13} />
-                  Websites
+                  <span className="flex -space-x-1">
+                    {(sources ?? []).slice(0, 3).map((s, i) => (
+                      <SiteIcon key={i} domain={s.domain || ""} size={12} />
+                    ))}
+                  </span>
+                  {t("message.websitesLabel")}
                 </button>
               )}
             </div>
+            {/* A generated document gets a download card, since the whole point
+                of the request was a file. Suppressed while streaming so the
+                half-written markdown can't be turned into a document. */}
+            {process.env.NEXT_PUBLIC_STRUCTURED_DOCS !== "true" && !isUser && !isStreaming && isDocumentTypeId(message.documentType ?? "") && message.content.trim() && (
+              <div className="mt-3 w-full">
+                <DocumentCard
+                  document={toGeneratedDocument({ type: message.documentType as DocumentTypeId, markdown: message.content })}
+                  onPreview={
+                    onPreviewDocument
+                      ? (format, name) =>
+                          onPreviewDocument(
+                            toGeneratedDocument({
+                              type: message.documentType as DocumentTypeId,
+                              markdown: message.content,
+                            }),
+                            format,
+                            name,
+                          )
+                      : undefined
+                  }
+                  disabled={isLoading}
+                />
+              </div>
+            )}
+            {manualDoc && <GeneratedDocumentCard doc={manualDoc} onOpen={() => setManualPreview(true)} />}
+            {manualPreview && manualDoc && (
+              <PdfPreviewPanel url={`/api/documents/${manualDoc.id}/download?format=pdf`} title={manualDoc.title} onClose={() => setManualPreview(false)} />
+            )}
+            {process.env.NODE_ENV !== "production" && !isUser && typeof window !== "undefined" && window.localStorage?.getItem("orca-debug") === "1" && (
+              <div className="mt-1 text-[10px] text-[var(--text-muted)]">
+                [debug] flag={String(process.env.NEXT_PUBLIC_STRUCTURED_DOCS === "true")} detect={String(!!userMessage && !!detectDocumentRequest(userMessage))} docJsonBlock={String(/```document-json/.test(message.content))} parsed={String(!!extractDocumentJson(message.content))} mdFence={String(/```(?:markdown|md)/.test(message.content))} len={message.content.length}
+              </div>
+            )}
             {!isUser && onContinue && isIncomplete && (
               <div className="mt-3 flex items-center gap-2">
                 <button
@@ -1179,107 +674,40 @@ const MessageBubble = memo(function MessageBubble({
                     flex items-center gap-1.5
                     px-3 py-1.5
                     text-xs font-medium font-mono
-                    text-[#8b949e]
-                    border border-[#30363d]
+                    text-[#9a9a9a]
+                    border border-[#333333]
                     rounded-md
-                    hover:bg-[#21262d]
-                    hover:text-[#c9d1d9]
-                    hover:border-[#484f58]
+                    hover:bg-[#242424]
+                    hover:text-[#d4d4d4]
+                    hover:border-[#4d4d4d]
                     transition-all
                     disabled:opacity-40
                     disabled:cursor-not-allowed
                   "
                 >
-                  <span>Continue</span>
+                  <span>{t("message.continue")}</span>
                 </button>
               </div>
             )}
+            {suggestions && suggestions.length > 0 && (
+              <div className="mt-3 flex flex-wrap gap-2">
+                {suggestions.map((s, i) => (
+                  <button
+                    key={i}
+                    type="button"
+                    onClick={() => onSuggestion?.(s)}
+                    disabled={!onSuggestion}
+                    className="group/followup flex items-center gap-1.5 rounded-full border border-[#333333] bg-[#121212] px-3 py-1.5 text-left text-[12px] leading-5 text-[#9a9a9a] transition-all hover:border-[#d4d4d4] dc-l-adh hover:bg-[#1a1a1a] hover:text-[#f5f5f5] disabled:opacity-50"
+                  >
+                    <span className="text-[#7a7a7a] transition-colors group-hover/followup:text-[#e5e5e5] dc-l-gh">
+                      +
+                    </span>
+                    <span className="truncate">{s}</span>
+                  </button>
+                ))}
+              </div>
+            )}
           </div>
-        </div>
-      )}
-    </div>
-  );
-});
-
-// =========================================
-// Privacy Indicator Component - MEMOIZED
-// Shows whether the current model is local (data stays on device) or remote
-// (prompts are sent to a third-party provider).
-// =========================================
-const PrivacyIndicator = memo(function PrivacyIndicator({
-  isLocal,
-  provider,
-}: {
-  isLocal: boolean;
-  provider: string;
-}) {
-  const [open, setOpen] = useState(false);
-  const ref = useRef<HTMLDivElement>(null);
-  const [openRight, setOpenRight] = useState(false);
-
-  useEffect(() => {
-    if (!open) return;
-    const onDown = (e: MouseEvent) => {
-      if (ref.current && !ref.current.contains(e.target as Node)) setOpen(false);
-    };
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") setOpen(false);
-    };
-    document.addEventListener("mousedown", onDown);
-    document.addEventListener("keydown", onKey);
-    return () => {
-      document.removeEventListener("mousedown", onDown);
-      document.removeEventListener("keydown", onKey);
-    };
-  }, [open]);
-
-  return (
-    <div ref={ref} className="relative">
-      <button
-        type="button"
-        onClick={() => {
-          // Open the popover on the side with enough room so no part is hidden.
-          const b = ref.current?.getBoundingClientRect();
-          const boxW = 300;
-          // Opening LEFT (right-0) extends the boxW from the badge's right
-          // edge; if that would go off the left edge, flip to opening RIGHT.
-          const leftEdge = (b?.right ?? 0) - boxW;
-          setOpenRight(leftEdge < 8);
-          setOpen((o) => !o);
-        }}
-        title={
-          isLocal
-            ? "Local model — your data stays on this device"
-            : `Remote model (${provider}) — prompts are sent to this provider`
-        }
-        className={`dc-privacy-badge flex h-9 items-center gap-1.5 rounded-md border px-3 text-[12px] font-medium transition-all ${
-          isLocal
-            ? "border-[#238636]/40 bg-[#238636]/10 text-[#3fb950] hover:border-[#2ea043]/60"
-            : "border-[#30363d] bg-[#161b22] text-[#8b949e] hover:border-[#484f58] hover:bg-[#21262d] hover:text-[#c9d1d9]"
-        }`}
-      >
-        <span
-          className={`h-1.5 w-1.5 rounded-full ${
-            isLocal ? "bg-[#3fb950]" : "bg-[#8b949e]"
-          }`}
-        />
-        {isLocal ? "Local" : "Online"}
-      </button>
-
-      {open && (
-        <div className={`dc-popover absolute top-[110%] z-50 w-[300px] rounded-md border border-[#30363d] bg-[#161b22] p-3.5 shadow-[0_14px_40px_rgba(0,0,0,0.5)] ring-1 ring-black/50 animate-in zoom-in-95 duration-150 ${
-          openRight
-            ? "left-0 origin-top-left max-md:max-w-[70vw]"
-            : "right-0 origin-top-right max-md:w-[260px] max-md:max-w-[70vw]"
-        }`}>
-          <p className="text-[13px] font-semibold text-[#e6edf3]">
-            {isLocal ? "Local model" : "Online model"}
-          </p>
-          <p className="mt-1.5 text-[12px] leading-relaxed text-[#8b949e]">
-            {isLocal
-              ? "This model runs entirely on your device. Your prompts and chats never leave this machine."
-              : `This model runs on ${provider}. Your current prompt and recent context are sent to that provider to generate a reply.`}
-          </p>
         </div>
       )}
     </div>
@@ -1294,7 +722,10 @@ export default function MainChat({
   onOpenSidebar,
   onChatIdChange,
   chatId: externalChatId,
+  focusMessageId,
+  onFocusMessageHandled,
 }: MainChatProps) {
+  const t = useT();
   // --- State ---
   const [messages, setMessages] = useState<Message[]>([]);
   const [editingId, setEditingId] = useState<number | null>(null);
@@ -1304,13 +735,27 @@ export default function MainChat({
   const [sourcesByMessage, setSourcesByMessage] = useState<
     Record<number, Source[]>
   >({});
+  const [suggestionsByMessage, setSuggestionsByMessage] = useState<
+    Record<number, string[]>
+  >({});
   const [filesByMessage, setFilesByMessage] = useState<Record<number, File[]>>({});
   const [currentChatId, setCurrentChatId] = useState<string | null>(
     externalChatId || null
   );
-  const [previewFile, setPreviewFile] = useState<File | null>(null);
-  const [previewSources, setPreviewSources] = useState<Source[] | null>(null);
-  const [isPreviewOpen, setIsPreviewOpen] = useState(false);
+  /**
+   * The one right-hand preview slot.
+   *
+   * Uploaded files, reference sites and generated documents were three separate
+   * pieces of state, so opening an upload left a generated document's panel
+   * mounted too and the two sat side by side, squeezing the chat into a sliver.
+   * One value cannot be in two places: opening anything necessarily replaces
+   * whatever was there, which is the behaviour the single close button implies.
+   */
+  const [preview, setPreview] = useState<PreviewTarget | null>(null);
+  const [structuredDocPreview, setStructuredDocPreview] = useState<{ id: string; title: string; format: "pdf" | "docx" } | null>(null);
+  const [previewRatio, setPreviewRatio] = useState<number>(() => { try { const v = localStorage.getItem("orcachat_preview_ratio"); return v ? parseFloat(v) : 0.5; } catch { return 0.5; } });
+  const [previewExpanded, setPreviewExpanded] = useState(false);
+  const contentRef = useRef<HTMLDivElement>(null);
   const [isIncomplete, setIsIncomplete] = useState(false);
   const [lastAssistantId, setLastAssistantId] = useState<number | null>(null);
 
@@ -1324,6 +769,24 @@ export default function MainChat({
   const [freeLimitReached, setFreeLimitReached] = useState(false);
   const [showModelsManager, setShowModelsManager] = useState(false);
   const [showGuide, setShowGuide] = useState(false);
+  // Image generation reuses this same chat: the composer stays put and the
+  // picture lands in the conversation as a normal reply.
+  const [composerMode, setComposerMode] = useState<ComposerMode>("chat");
+  const [imageQuota, setImageQuota] = useState<{ remaining: number; limit: number } | null>(null);
+  const [imagePendingId, setImagePendingId] = useState<number | null>(null);
+  // Shape and encoding for the next generation, remembered across reloads. Read
+  // lazily rather than in an effect: the picker only renders in image mode,
+  // which is never restored from storage, so there is nothing to mismatch.
+  const [imageOptions, setImageOptions] = useState<ImageOptions>(readStoredImageOptions);
+  // Deep research spends several seconds on the server BEFORE the first token
+  // arrives (plan → search → fetch pages). Without a distinct status the user
+  // just sees an empty bubble and assumes it hung, so this stays on until real
+  // content starts streaming.
+  const [isResearching, setIsResearching] = useState(false);
+  const [sportsCard, setSportsCard] = useState<{
+    query: string;
+    match: SportsMatch;
+  } | null>(null);
 
   useEffect(() => {
     let active = true;
@@ -1359,6 +822,22 @@ export default function MainChat({
     []
   );
 
+  const handleImageAspectRatioChange = useCallback((ratio: ImageAspectRatio) => {
+    setImageOptions((prev) => {
+      const next = { ...prev, aspectRatio: ratio };
+      writeStoredImageOptions(next);
+      return next;
+    });
+  }, []);
+
+  const handleImageFormatChange = useCallback((format: ImageOutputFormat) => {
+    setImageOptions((prev) => {
+      const next = { ...prev, format };
+      writeStoredImageOptions(next);
+      return next;
+    });
+  }, []);
+
   useEffect(() => {
     const openManager = () => setShowModelsManager(true);
     window.addEventListener("open-models-manager", openManager);
@@ -1392,9 +871,6 @@ export default function MainChat({
   // Timer for the theme crossfade (removes the body fade class after it ends).
   const fadeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const abortControllerRef = useRef<AbortController | null>(null);
-  const chatInputRef = useRef<{ setInput: (value: string) => void } | null>(
-    null
-  );
   // Tracks whether THIS instance is still on screen. When the user switches to
   // another chat mid-generation, the fetch keeps running in the background (so
   // the reply is never lost) but state updates are skipped.
@@ -1440,6 +916,10 @@ export default function MainChat({
     (async () => {
       await ensureChatsLoaded();
       if (cancelled) return;
+      // Whatever was being previewed belonged to the chat being left, and an
+      // uploaded File object does not belong to the next one. Closing it here
+      // covers every switch: to another saved chat or to a new one.
+      setPreview(null);
       if (externalChatId) {
         const session = getChatSession(externalChatId);
         if (session) {
@@ -1456,6 +936,7 @@ export default function MainChat({
             }
           );
           setSourcesByMessage(sbm);
+          setSuggestionsByMessage({});
           setFilesByMessage({});
           setError(null);
           // Reset the 7-day auto-delete timer for this chat on open.
@@ -1471,15 +952,13 @@ export default function MainChat({
         currentChatIdRef.current = newId;
         setMessages([]);
         setSourcesByMessage({});
+        setSuggestionsByMessage({});
         setFilesByMessage({});
         setError(null);
         setIsLoading(false);
         setIsIncomplete(false);
         setLastAssistantId(null);
         setEditingId(null);
-        setPreviewFile(null);
-        setPreviewSources(null);
-        setIsPreviewOpen(false);
         setFreeLimitReached(false);
         onChatIdChange?.(newId);
       }
@@ -1502,6 +981,37 @@ export default function MainChat({
     el.scrollTop = el.scrollHeight;
   }, [messages, isLoading]);
 
+  // ✅ Scroll to + flash a message when one is selected from the sidebar's
+  // cross-chat search. Re-runs as messages hydrate after a chat load, then
+  // signals the parent to clear focusMessageId so it never fires again.
+  useEffect(() => {
+    if (focusMessageId == null) return;
+    let done = false;
+    const finish = () => {
+      if (done) return;
+      done = true;
+      onFocusMessageHandled?.();
+    };
+    const timer = setTimeout(finish, 2000);
+    const tryFocus = () => {
+      const el = scrollContainerRef.current?.querySelector(
+        `[data-msg-id="${focusMessageId}"]`
+      );
+      if (el) {
+        el.scrollIntoView({ block: "center", behavior: "smooth" });
+        el.classList.add("dc-focus-flash");
+        setTimeout(() => el.classList.remove("dc-focus-flash"), 2200);
+        finish();
+      }
+    };
+    tryFocus();
+    const raf = requestAnimationFrame(tryFocus);
+    return () => {
+      clearTimeout(timer);
+      cancelAnimationFrame(raf);
+    };
+  }, [focusMessageId, messages, onFocusMessageHandled]);
+
   const handleScroll = useCallback(() => {
     const el = scrollContainerRef.current;
     if (!el) return;
@@ -1515,7 +1025,7 @@ export default function MainChat({
   // Keep the shadow gradient's color in sync with the active theme, and run a
   // brief crossfade so the dark/light switch feels smooth app-wide.
   useEffect(() => {
-    const sync = () => setThemeMode(getTheme());
+    const sync = () => setThemeMode(resolveTheme(getTheme()));
     sync(); // match the stored theme after hydration (SSR-safe start = dark)
     window.addEventListener(THEME_UPDATED_EVENT, sync);
 
@@ -1571,7 +1081,14 @@ export default function MainChat({
   const fetchAIResponse = useCallback(
     async (
       userMessages: Message[],
-      replaceMessageId?: number
+      replaceMessageId?: number,
+      // Deep research is a property of the REQUEST, not the composer: it must
+      // survive into regenerate/edit, which re-call this with historical
+      // messages and no access to `composerMode`. Defaults to false so every
+      // existing call site keeps its current (quick-search) behaviour.
+      // documentType works the same way: an auto-detected document request must
+      // still produce a document when the reply is regenerated or edited.
+      options?: { deepSearch?: boolean; documentType?: string }
     ): Promise<{ content: string; id: number; sources: Source[] } | null> => {
       abortControllerRef.current = new AbortController();
 
@@ -1581,6 +1098,7 @@ export default function MainChat({
       let assistantMessage: Message | null = null;
       let fullResponse = "";
       let streamSources: Source[] = [];
+      let streamSuggestions: string[] = [];
 
       // The chat this request belongs to, captured up front so a background
       // stream (after the user switches chat) still writes to the right place.
@@ -1639,6 +1157,13 @@ export default function MainChat({
               content: msg.llmContent ?? msg.content,
             })),
             webSearch: webSearchEnabled,
+            // Deep search upgrades the search stage on the server; it only
+            // means anything when search is on at all, so a user who turned
+            // search off doesn't get it silently switched back on.
+            deepSearch: webSearchEnabled && options?.deepSearch === true,
+            // Server validates this against the document catalog and injects
+            // the matching section-outline prompt.
+            documentType: options?.documentType,
             webSearchQuery: (() => {
               const last = [...userMessages]
                 .reverse()
@@ -1727,8 +1252,15 @@ export default function MainChat({
                   continue;
                 }
 
+                // Follow-up question suggestions (attached after the stream)
+                if (Array.isArray(parsed.suggestions)) {
+                  streamSuggestions = parsed.suggestions;
+                  continue;
+                }
+
                 // Non-streamed / cached full response
                 if (typeof parsed.response === "string" && parsed.response) {
+                  setIsResearching(false);
                   if (Array.isArray(parsed.sources) && parsed.sources.length > 0) {
                     streamSources = parsed.sources;
                   }
@@ -1749,6 +1281,8 @@ export default function MainChat({
                 const finishReason = parsed.choices?.[0]?.finish_reason;
 
                 if (content) {
+                  // The model is answering now, so the research phase is over.
+                  setIsResearching(false);
                   fullResponse += content;
                   // Throttled render: batch token updates to ~40ms intervals so
                   // we don't re-render the whole tree on every streamed token.
@@ -1794,10 +1328,12 @@ export default function MainChat({
         // Flush any content that was throttled out of the last render window
         // so the final reply always matches the streamed text exactly.
         if (fullResponse && assistantMessage && isCurrentChat()) {
+          const { renumberCitations } = await import("@/lib/citationLine");
+          const { text: renumbered, cited } = renumberCitations(fullResponse, streamSources);
           updateMsgs((prev) =>
             prev.map((msg) =>
               msg.id === assistantMessage!.id
-                ? { ...msg, content: fullResponse }
+                ? { ...msg, content: renumbered, sources: streamSources, citedSources: cited, allSources: streamSources }
                 : msg
             )
           );
@@ -1813,12 +1349,27 @@ export default function MainChat({
           }
         }
 
+        if (streamSuggestions.length > 0 && assistantMessage) {
+          const sugMsgId = assistantMessage.id;
+          if (isCurrentChat()) {
+            setSuggestionsByMessage((prev) => ({
+              ...prev,
+              [sugMsgId]: streamSuggestions,
+            }));
+          }
+        }
+
         // ✅ Final save — replace/append the finished assistant message.
+        // Save the RENUMBERED text and both source lists so a reload shows
+        // exactly the same answer/citations/badges as the live reply.
         if (chatId && fullResponse && assistantMessage) {
+          const { text: finalText, cited: finalCited } = renumberCitations(fullResponse, streamSources);
           persistStream({
             ...assistantMessage,
-            content: fullResponse,
+            content: finalText,
             sources: streamSources,
+            citedSources: finalCited,
+            allSources: streamSources,
           });
         }
 
@@ -1874,6 +1425,115 @@ export default function MainChat({
     [selectedModelId, selectedModelApiKey, selectedModelBaseUrl, currentChatId, webSearchEnabled, updateMsgs]
   );
 
+  // --- IMAGE GENERATION ---
+  // Read the remaining daily allowance so the composer chip can show it.
+  // Best-effort: a failure here must not stop the chat from working.
+  useEffect(() => {
+    let active = true;
+    fetch("/api/image", {
+      headers: { "X-Client-Token": getAnonClientToken() },
+      cache: "no-store",
+    })
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data) => {
+        if (active && data) {
+          setImageQuota({ remaining: data.remaining, limit: data.dailyLimit });
+        }
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  /**
+   * Generate an image and fold it into `base` as the reply at `targetId`.
+   *
+   * `base` is passed in rather than read from state because the caller has
+   * usually just appended a user message and an empty placeholder; reading
+   * `messages` here would capture the pre-update array and silently drop both.
+   *
+   * `reuse` carries the shape and encoding of the image being replaced, so a
+   * re-roll reproduces the original framing instead of adopting whatever the
+   * picker happens to show now.
+   */
+  const generateImageInto = useCallback(
+    async (
+      prompt: string,
+      targetId: number,
+      base: Message[],
+      reuse?: Pick<MessageImage, "aspectRatio"> & { format?: ImageOutputFormat }
+    ) => {
+      const promptAspectRatio = parseAspectRatio(reuse?.aspectRatio ?? imageOptions.aspectRatio);
+      const promptFormat = parseOutputFormat(reuse?.format ?? imageOptions.format);
+
+      setImagePendingId(targetId);
+      setIsLoading(true);
+      setError(null);
+
+      let next = base;
+
+      try {
+        const res = await fetch("/api/image", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "X-Client-Token": getAnonClientToken(),
+          },
+          body: JSON.stringify({
+            prompt,
+            // Whatever the picker currently shows. Re-rolls deliberately reuse
+            // the stored image's own shape rather than the picker's, so
+            // regenerating a portrait does not silently come back square.
+            aspectRatio: promptAspectRatio,
+            format: promptFormat,
+            // Minutes east of UTC, so the daily budget rolls over at the
+            // visitor's own midnight rather than UTC's.
+            tzOffset: -new Date().getTimezoneOffset(),
+          }),
+        });
+
+        const data = await res.json().catch(() => ({}));
+
+        if (typeof data.remaining === "number") {
+          setImageQuota({ remaining: data.remaining, limit: data.limit });
+        }
+
+        next = base.map((m) => {
+          if (m.id !== targetId) return m;
+          if (res.ok && data.image) {
+            return {
+              ...m,
+              content: data.prompt || prompt,
+              image: {
+                dataUrl: data.image as string,
+                prompt: (data.prompt as string) || prompt,
+                bytes: (data.bytes as number) ?? 0,
+                aspectRatio: (data.aspectRatio as string) || promptAspectRatio,
+              },
+            };
+          }
+          return {
+            ...m,
+            content: `${t("message.error")} ${data.error || t("message.imageError")}`,
+          };
+        });
+      } catch {
+        next = base.map((m) =>
+          m.id === targetId
+            ? { ...m, content: `${t("message.error")} ${t("message.imageUnreachable")}` }
+            : m
+        );
+      }
+
+      setMessages(next);
+      saveChatToStorage(next);
+      setImagePendingId(null);
+      setIsLoading(false);
+    },
+    [saveChatToStorage, imageOptions, t]
+  );
+
   // --- SEND MESSAGE ---
   const handleSend = useCallback(
     async (content: string, files?: File[]) => {
@@ -1881,6 +1541,26 @@ export default function MainChat({
       if (!trimmedContent && (!files || files.length === 0)) return;
 
       setError(null);
+
+      // Image mode short-circuits the chat pipeline: the message becomes an
+      // image request instead of a prompt for the text model. Files are
+      // ignored here — they are inputs the text model reads, so an attachment
+      // falls through to the normal chat path below.
+      if (composerMode === "image" && trimmedContent && !files?.length) {
+        userScrolledUpRef.current = false;
+
+        const placeholderId = Date.now() + 1;
+        const withPlaceholder: Message[] = [
+          ...messages,
+          { id: Date.now(), role: "user", content: trimmedContent },
+          { id: placeholderId, role: "assistant", content: "" },
+        ];
+
+        setMessages(withPlaceholder);
+        saveChatToStorage(withPlaceholder);
+        void generateImageInto(trimmedContent, placeholderId, withPlaceholder);
+        return;
+      }
 
       // Free-tier limit: hard cap of FREE_TIER_LIMIT sends per chat on the
       // free tier (no custom model). Once the budget for this chat is used up,
@@ -1891,9 +1571,7 @@ export default function MainChat({
         const current = getFreeTierUsage(currentChatId ?? "");
         if (current.remaining <= 0) {
           setFreeLimitReached(true);
-          setError(
-            "You've used your 10 free replies for this chat. Start a new chat or add your own model to continue."
-          );
+          setError(t("chat.freeLimitMessage"));
           return;
         }
         consumeFreeTierChat(currentChatId ?? "");
@@ -1909,7 +1587,7 @@ export default function MainChat({
 
         for (const file of files) {
           try {
-            const text = await extractFileText(file);
+            const text = await extractFileText(file, t);
             const cleaned = text.trim().slice(0, MAX_FILE_CHARS);
             if (cleaned) {
               fileContent += `\n\n[Attached file: ${file.name}]\n${cleaned}\n`;
@@ -1935,7 +1613,7 @@ export default function MainChat({
         id: Date.now(),
         role: "user",
         content: trimmedContent || (files && files.length > 0
-          ? "Please analyze the attached files:"
+          ? t("chat.filesOnly")
           : ""),
         ...(files && files.length > 0
           ? {
@@ -1959,14 +1637,48 @@ export default function MainChat({
 
       const updatedMessages = [...messages, userMessage];
       setMessages(updatedMessages);
+      userScrolledUpRef.current = false;
+      setIsUserScrolledUp(false);
       setIsLoading(true);
 
       saveChatToStorage(updatedMessages);
 
+      // Sports live-score card: fire a cheap, cached lookup in parallel with
+      // the AI call when the query looks sports-related.
+      if (!files?.length && looksLikeSportsQuery(trimmedContent)) {
+        void getSportsMatch(trimmedContent).then((m) => {
+          if (m) {
+            setSportsCard({ query: trimmedContent, match: m });
+          } else {
+            setSportsCard((prev) => (prev && prev.query === trimmedContent ? null : prev));
+          }
+        });
+      }
+
       try {
-        const aiResponse = await fetchAIResponse(updatedMessages);
+        // Deep search is a per-send choice, not a persistent setting, so it is
+        // captured here and handed to this one request.
+        const deepSearchThisSend = composerMode === "deepSearch";
+        setIsResearching(deepSearchThisSend);
+
+        // Document mode works the same way, plus auto-detection: the composer
+        // can be left on "chat" and "write me a resume" still produces a
+        // document. An explicit Document mode wins, and falls back to detecting
+        // the kind from the prompt ("write a cover letter").
+        const documentThisSend =
+          composerMode === "document"
+            ? (detectDocumentRequest(trimmedContent)?.type ?? "generic")
+            : files?.length
+              ? undefined
+              : detectDocumentRequest(trimmedContent)?.type;
+
+        const aiResponse = await fetchAIResponse(updatedMessages, undefined, {
+          deepSearch: deepSearchThisSend,
+          documentType: documentThisSend,
+        });
 
         if (aiResponse === null) {
+          setIsResearching(false);
           setIsLoading(false);
           return;
         }
@@ -1976,6 +1688,7 @@ export default function MainChat({
           role: "assistant",
           content: aiResponse.content,
           sources: aiResponse.sources.length > 0 ? aiResponse.sources : undefined,
+          documentType: documentThisSend,
         };
 
         const finalMessages = [...updatedMessages, assistantMessage];
@@ -1986,22 +1699,23 @@ export default function MainChat({
       } catch (error) {
         const errMsg = error instanceof Error ? error.message : String(error);
         console.error("❌ Error in handleSend:", error);
-        setError(errMsg || "Failed to get AI response");
+        setError(errMsg || t("chat.failedResponse"));
 
         const errorMessage: Message = {
           id: Date.now() + 1,
           role: "assistant",
-          content: `⚠️ **Error:** ${errMsg || "Failed to connect to AI service. Please try again."}`,
+          content: `${t("message.error")} ${errMsg || t("chat.connectFailed")}`,
         };
         const finalMessages = [...updatedMessages, errorMessage];
         setMessages(finalMessages);
         saveChatToStorage(finalMessages);
       } finally {
+        setIsResearching(false);
         setIsLoading(false);
         abortControllerRef.current = null;
       }
     },
-    [messages, saveChatToStorage, fetchAIResponse, selectedModelApiKey, selectedModelBaseUrl, currentChatId]
+    [messages, saveChatToStorage, fetchAIResponse, selectedModelApiKey, selectedModelBaseUrl, currentChatId, composerMode, generateImageInto, t]
   );
 
   // --- CONTINUE GENERATION ---
@@ -2013,9 +1727,7 @@ const handleContinue = useCallback(async () => {
   const onFreeTier = !selectedModelApiKey && !selectedModelBaseUrl;
   if (onFreeTier && getFreeTierUsage(currentChatId ?? "").remaining <= 0) {
     setFreeLimitReached(true);
-    setError(
-      "You've used your 10 free replies for this chat. Start a new chat or add your own model to continue."
-    );
+    setError(t("chat.freeLimitMessage"));
     return;
   }
 
@@ -2205,10 +1917,10 @@ const handleContinue = useCallback(async () => {
 
   } catch (error) {
     console.error("❌ Continue Error:", error);
-    setError(error instanceof Error ? error.message : "Failed to continue generation");
+    setError(error instanceof Error ? error.message : t("chat.continueFailed"));
     setIsLoading(false);
   }
-}, [messages, lastAssistantId, selectedModelId, selectedModelApiKey, selectedModelBaseUrl, currentChatId, updateMsgs]);
+}, [messages, lastAssistantId, selectedModelId, selectedModelApiKey, selectedModelBaseUrl, currentChatId, updateMsgs, t]);
 
   // --- REGENERATE ---
   const handleRegenerate = useCallback(
@@ -2231,6 +1943,24 @@ const handleContinue = useCallback(async () => {
       // (no truncating/removing later turns).
       const targetId = messages[messageIndex].id;
 
+      // An image reply re-rolls the image from its own prompt rather than
+      // asking the text model to repeat itself, which it cannot do.
+      if (messages[messageIndex].image) {
+        const previous = messages[messageIndex].image!;
+        const cleared: Message[] = messages.map((msg) =>
+          msg.id === targetId ? { ...msg, content: "", image: undefined } : msg
+        );
+        setMessages(cleared);
+        saveChatToStorage(cleared);
+        // The encoding is not stored on the message, but the data URL is
+        // self-describing, so a re-roll can read it back off the old bytes.
+        void generateImageInto(previous.prompt, targetId, cleared, {
+          aspectRatio: previous.aspectRatio,
+          format: previous.dataUrl.startsWith("data:image/png") ? "png" : "jpeg",
+        });
+        return;
+      }
+
       setMessages((prev) =>
         prev.map((msg) =>
           msg.id === targetId
@@ -2239,11 +1969,24 @@ const handleContinue = useCallback(async () => {
         )
       );
 
+      setSuggestionsByMessage((prev) => {
+        const next = { ...prev };
+        delete next[targetId];
+        return next;
+      });
+
+      userScrolledUpRef.current = false;
+      setIsUserScrolledUp(false);
       setIsLoading(true);
       try {
-        // Send only the history up to the user prompt for context.
+        // Send only the history up to the user prompt for context. A document
+        // reply is re-written as a document, so its type has to travel with the
+        // request instead of being read off the composer.
         const contextMessages = messages.slice(0, userMessageIndex + 1);
-        const aiResponse = await fetchAIResponse(contextMessages, targetId);
+        const documentType =
+          messages[messageIndex].documentType ??
+          detectDocumentRequest(contextMessages[contextMessages.length - 1]?.content)?.type;
+        const aiResponse = await fetchAIResponse(contextMessages, targetId, { documentType });
 
         if (aiResponse) {
           setMessages((prev) =>
@@ -2278,14 +2021,14 @@ const handleContinue = useCallback(async () => {
         }
       } catch (error) {
         const errMsg = error instanceof Error ? error.message : String(error);
-        setError(errMsg || "Failed to regenerate response");
+        setError(errMsg || t("chat.regenerateFailed"));
 
         setMessages((prev) =>
           prev.map((msg) =>
             msg.id === targetId
               ? {
                   ...msg,
-                  content: `⚠️ **Error:** ${errMsg || "Failed to regenerate response. Please try again."}`,
+                  content: `${t("message.error")} ${errMsg || t("chat.regenerateFailedRetry")}`,
                 }
               : msg
           )
@@ -2295,7 +2038,7 @@ const handleContinue = useCallback(async () => {
             msg.id === targetId
               ? {
                   ...msg,
-                  content: `⚠️ **Error:** ${errMsg || "Failed to regenerate response. Please try again."}`,
+                  content: `${t("message.error")} ${errMsg || t("chat.regenerateFailedRetry")}`,
                 }
               : msg
           )
@@ -2305,7 +2048,7 @@ const handleContinue = useCallback(async () => {
         abortControllerRef.current = null;
       }
     },
-    [messages, fetchAIResponse, saveChatToStorage]
+    [messages, fetchAIResponse, saveChatToStorage, generateImageInto, t]
   );
 
   // --- Edit Message ---
@@ -2346,7 +2089,11 @@ const editMessage = useCallback(
       // ✅ Resend the edited message
       setIsLoading(true);
       try {
-        const aiResponse = await fetchAIResponse(newMessages);
+        // Re-detect from the edited text: the user may have turned "make a
+        // report" into "thanks, that works" or vice versa.
+        const aiResponse = await fetchAIResponse(newMessages, undefined, {
+          documentType: detectDocumentRequest(trimmedContent)?.type,
+        });
         
         if (aiResponse) {
           const assistantMessage: Message = {
@@ -2361,7 +2108,7 @@ const editMessage = useCallback(
           setError(null);
         }
       } catch (error) {
-        setError(error instanceof Error ? error.message : "Failed to get AI response");
+        setError(error instanceof Error ? error.message : t("chat.failedResponse"));
       } finally {
         setIsLoading(false);
       }
@@ -2374,41 +2121,20 @@ const editMessage = useCallback(
       saveChatToStorage(updatedMessages);
     }
   },
-  [messages, fetchAIResponse, saveChatToStorage]
+  [messages, fetchAIResponse, saveChatToStorage, t]
 );
 
   // --- File Preview Handler ---
-  const handleFilePreview = useCallback(
-    (file: File) => {
-      setPreviewSources(null);
-      setPreviewFile(file);
-      setIsPreviewOpen(true);
-    },
-    []
-  );
+  const handleFilePreview = useCallback((file: File) => {
+    setPreview({ kind: "file", file });
+  }, []);
 
   // --- Reference Websites Preview Handler ---
-  const openSourcesPreview = useCallback(
-    (srces: Source[]) => {
-      setPreviewFile(null);
-      setPreviewSources(srces);
-      setIsPreviewOpen(true);
-    },
-    []
-  );
+  const openSourcesPreview = useCallback((srces: Source[]) => {
+    setPreview({ kind: "sources", sources: srces });
+  }, []);
 
   const hasMessages = messages.length > 0;
-
-  // Privacy indicator: whether the current model runs locally (no data leaves
-  // the device) or remotely (prompts are sent to a provider). Memoized since the
-  // provider is fixed until the model changes and checks run on every render.
-  const { currentIsLocal, currentProvider } = useMemo(
-    () => ({
-      currentIsLocal: isLocalModel(selectedModelId, selectedModelBaseUrl),
-      currentProvider: describeProvider(selectedModelId),
-    }),
-    [selectedModelId, selectedModelBaseUrl]
-  );
 
   // Stable handler identities so memo'd children (ChatInput etc.) don't
   // re-render when only parent state changes.
@@ -2420,20 +2146,27 @@ const editMessage = useCallback(
     }
   }, []);
 
+  /** The one way out of the preview slot, whatever it was showing. */
   const closePreview = useCallback(() => {
-    setIsPreviewOpen(false);
-    setPreviewFile(null);
-    setPreviewSources(null);
+    setPreview(null);
   }, []);
 
-  const handleFileRemove = useCallback(
-    (file: File) => {
-      if (previewFile === file) {
-        closePreview();
-      }
+  // Which row was clicked decides what the panel shows: the DOCX row previews
+  // the real .docx, the PDF row the print output. The name comes from the card
+  // so the panel's download reuses what the user typed. Setting the slot is
+  // also what closes any upload that was open, since there is only one slot.
+  const openDocumentPreview = useCallback(
+    (document: GeneratedDocument, format: DocumentFormat, name: string) => {
+      setPreview({ kind: "document", document, format, name });
     },
-    [previewFile, closePreview]
+    []
   );
+
+  const handleFileRemove = useCallback((file: File) => {
+    setPreview((current) =>
+      current?.kind === "file" && current.file === file ? null : current
+    );
+  }, []);
 
   const handleOpenModelsManager = useCallback(() => setShowModelsManager(true), []);
   const handleOpenGuide = useCallback(() => setShowGuide(true), []);
@@ -2450,6 +2183,9 @@ const editMessage = useCallback(
         onRegenerate: () => void;
         onShowSources: (() => void) | undefined;
         onOpenAttachment: ((i: number) => void) | undefined;
+        suggestions: string[];
+        onSuggestion: ((q: string) => void) | undefined;
+        sources: Source[];
       }
     > = {};
     for (const msg of messages) {
@@ -2472,23 +2208,39 @@ const editMessage = useCallback(
                 if (f) handleFilePreview(f);
               }
             : undefined,
+        suggestions: suggestionsByMessage[msg.id] || [],
+        onSuggestion: messages.length > 0 ? (q) => handleSend(q) : undefined,
+        // Empty for a user turn, which is what makes the "Sources:" line a
+        // property of the reply rather than of the whole bubble.
+        sources: msg.role === "assistant" ? srcs : [],
       };
     }
     return map;
   }, [
     messages,
     sourcesByMessage,
+    suggestionsByMessage,
     filesByMessage,
     editMessage,
     handleRegenerate,
     openSourcesPreview,
     handleFilePreview,
+    handleSend,
   ]);
+
+  // One label for whichever pending work is currently in flight. Deep research
+  // and image generation are both silent on the wire until they produce
+  // something, so the status has to say which one is happening.
+  const pendingLabel = imagePendingId !== null
+    ? t("chat.generatingImage")
+    : isResearching
+      ? t("chat.researching")
+      : undefined;
 
   return (
     <>
-      <div className="flex min-w-0 flex-1">
-        <main className="relative flex min-w-0 flex-1 flex-col bg-[#0d1117] min-h-0 transition-[width] duration-300 sm:min-w-[440px]">
+      <div ref={contentRef} className="flex min-w-0 flex-1">
+        <main className="dc-canvas relative flex min-w-0 flex-1 flex-col bg-[#0a0a0a] min-h-0 transition-[width] duration-300 sm:min-w-[440px]">
 
         {/* In-flow header: keeps content clipped BELOW the divider line */}
         <header className="relative z-30 flex shrink-0 flex-col">
@@ -2497,26 +2249,19 @@ const editMessage = useCallback(
               <button
                 type="button"
                 onClick={onOpenSidebar}
-                className="group flex h-10 w-10 items-center justify-center rounded-md border border-[#30363d] bg-[#161b22] text-[#8b949e] transition-all hover:border-[#484f58] hover:bg-[#21262d] hover:text-[#c9d1d9]"
+                className="group flex h-10 w-10 items-center justify-center rounded-md border border-[#333333] bg-[#121212] text-[#9a9a9a] transition-all hover:border-[#4d4d4d] hover:bg-[#242424] hover:text-[#d4d4d4]"
               >
                 <PanelLeft size={19} strokeWidth={1.5} />
               </button>
             )}
             <div className="ml-auto flex items-center gap-2">
-              <PrivacyIndicator
-                isLocal={currentIsLocal}
-                provider={currentProvider}
-              />
-              <ModelSelector
-                selectedModelId={selectedModelId}
-                fallbackModelId={FREE_TIER_MODEL}
-                onModelChange={handleModelChange}
-              />
               <button
                 onClick={() => setShowGuide(true)}
-                className="group flex h-9 items-center rounded-md border border-[#30363d] bg-[#161b22] px-4 text-sm font-medium text-[#8b949e] transition-all hover:border-[#484f58] hover:bg-[#21262d] hover:text-[#c9d1d9]"
+                title="Guide"
+                aria-label="Guide"
+                className="flex h-9 w-9 items-center justify-center rounded-full text-[var(--text-secondary)] hover:bg-[var(--surface-2)]"
               >
-                Guide
+                ?
               </button>
             </div>
           </div>
@@ -2528,11 +2273,11 @@ const editMessage = useCallback(
             }`}
             style={{
               background: `linear-gradient(to bottom, ${
-                themeMode === "light" ? "#f6f8fa" : "#0d1117"
+                themeMode === "light" ? "#f5f5f5" : "#0a0a0a"
               } 0%, ${
                 themeMode === "light"
-                  ? "rgba(246,248,250,0)"
-                  : "rgba(13,17,23,0)"
+                  ? "rgba(248, 248, 248, 0)"
+                  : "rgba(17, 17, 17, 0)"
               } 100%)`,
             }}
           />
@@ -2544,11 +2289,11 @@ const editMessage = useCallback(
             <NewChat />
             <div className="mt-10 w-full max-w-3xl">
               <ChatInput
-                ref={chatInputRef}
                 onSend={handleSend}
                 isLoading={isLoading}
                 onWebSearchChange={setWebSearchEnabled}
                 needsScrollArrow={false}
+                modelSelector={<ModelSelector selectedModelId={selectedModelId} onModelChange={handleModelChange} />}
                 onScrollToBottom={scrollToBottom}
                 onStop={handleStop}
                 onFilePreview={handleFilePreview}
@@ -2556,29 +2301,53 @@ const editMessage = useCallback(
                 freeLimitReached={freeLimitReached}
                 onAddKey={handleOpenModelsManager}
                 onTakeGuide={handleOpenGuide}
+                composerMode={composerMode}
+                onComposerModeChange={setComposerMode}
+                imageQuota={imageQuota}
+                imageAspectRatio={imageOptions.aspectRatio}
+                onImageAspectRatioChange={handleImageAspectRatioChange}
+                imageFormat={imageOptions.format}
+                onImageFormatChange={handleImageFormatChange}
               />
             </div>
           </div>
         ) : (
           /* ── Active chat: thread scrolls, input docks to the bottom ── */
           <>
+            {sportsCard && (
+              <div className="relative z-20 mx-auto w-full max-w-3xl shrink-0 px-5 pt-3 sm:px-4">
+                <SportsScoreCard
+                  key={sportsCard.query + sportsCard.match.url}
+                  query={sportsCard.query}
+                  match={sportsCard.match}
+                  onDismiss={() => setSportsCard(null)}
+                />
+              </div>
+            )}
+            {/* Selection actions for prose only. It self-scopes to
+                [data-selectable-msg], so nothing in the sidebar or the preview
+                panes can trigger it. Kept outside the scroller so a scroll
+                can't clip the fixed-position bar. */}
+            <SelectionToolbar />
+
             <div
               ref={scrollContainerRef}
               onScroll={handleScroll}
               className="chat-scrollbar flex-1 min-h-0 overflow-y-auto px-5 pb-44 pt-8 sm:px-4"
-              style={{ height: "100%" }}
+              style={{ height: "100%", contain: "layout" }}
             >
-              <div className="mx-auto flex w-full max-w-3xl flex-col gap-3">
+              <div className="mx-auto flex w-full max-w-3xl flex-col gap-6">
                 {error && (
-                  <div className="flex items-center gap-3 rounded-md border border-[#f85149]/20 bg-[#f85149]/5 px-4 py-3">
-                    <AlertCircle size={18} className="text-[#f85149] shrink-0" />
-                    <span className="text-sm text-[#f85149]">{error}</span>
+                  <div className="flex items-center gap-3 rounded-md border border-[#f5f5f5]/20 bg-[#3a3a3a]/5 px-4 py-3">
+                    <AlertCircle size={18} className="text-[#f5f5f5] shrink-0" />
+                    <span className="text-sm text-[#f5f5f5]">{error}</span>
                   </div>
                 )}
 
                 {/* eslint-disable-next-line react-hooks/refs -- false positive: no ref is read during render here (all ref access is in handlers/effects) */}
-                {messages.map((message) => {
+                {messages.map((message, idx) => {
                   const h = messageHandlers[message.id];
+                  const lastUserMsg = [...messages.slice(0, idx)].reverse().find((m) => m.role === "user")?.content || "";
                   return (
                     <MessageBubble
                       key={message.id}
@@ -2590,10 +2359,20 @@ const editMessage = useCallback(
                       onRegenerate={h?.onRegenerate ?? (() => {})}
                       isLoading={isLoading}
                       isIncomplete={isIncomplete && message.id === lastAssistantId}
+                      loadingLabel={pendingLabel}
                       onContinue={handleContinue}
                       hasSources={h?.onShowSources ? true : false}
                       onShowSources={h?.onShowSources}
                       onOpenAttachment={h?.onOpenAttachment}
+                      suggestions={h?.suggestions}
+                      onSuggestion={h?.onSuggestion}
+                      onPreviewDocument={openDocumentPreview}
+                       onPreviewStructured={(d) => setStructuredDocPreview(d)}
+                       openPreviewId={structuredDocPreview?.id}
+                       onPersistSpec={(spec) => updateMsgs((prev) => prev.map((m) => m.id === message.id ? { ...m, documentSpec: spec } : m))}
+                       initialSpec={message.documentSpec}
+                      sources={h?.sources}
+                      userMessage={lastUserMsg}
                     />
                   );
                 })}
@@ -2605,22 +2384,22 @@ const editMessage = useCallback(
           className="pointer-events-none absolute inset-x-0 bottom-0 h-24"
           style={{
             background: `linear-gradient(to top, ${
-              themeMode === "light" ? "#f6f8fa" : "#0d1117"
+              themeMode === "light" ? "#f5f5f5" : "#0a0a0a"
             } 0%, ${
               themeMode === "light"
-                ? "rgba(246, 248, 250, 0)"
-                : "rgba(13, 17, 23, 0)"
+                ? "rgba(248, 248, 248, 0)"
+                : "rgba(17, 17, 17, 0)"
             } 100%)`,
           }}
         />
         <div className="absolute bottom-0 left-0 right-0">
               <div className="mx-auto max-w-3xl px-4 pb-4">
-                <ChatInput
-                  ref={chatInputRef}
-                  onSend={handleSend}
+<ChatInput
+                onSend={handleSend}
                   isLoading={isLoading}
                   onWebSearchChange={setWebSearchEnabled}
                   needsScrollArrow={hasMessages && isUserScrolledUp}
+                  modelSelector={<ModelSelector selectedModelId={selectedModelId} onModelChange={handleModelChange} />}
                   onScrollToBottom={scrollToBottom}
                   onStop={handleStop}
                   onFilePreview={handleFilePreview}
@@ -2628,6 +2407,13 @@ const editMessage = useCallback(
                   freeLimitReached={freeLimitReached}
                   onAddKey={handleOpenModelsManager}
                   onTakeGuide={handleOpenGuide}
+                  composerMode={composerMode}
+                  onComposerModeChange={setComposerMode}
+                  imageQuota={imageQuota}
+                  imageAspectRatio={imageOptions.aspectRatio}
+                  onImageAspectRatioChange={handleImageAspectRatioChange}
+                  imageFormat={imageOptions.format}
+                  onImageFormatChange={handleImageFormatChange}
                 />
               </div>
             </div>
@@ -2635,12 +2421,56 @@ const editMessage = useCallback(
         )}
       </main>
 
-      <FilePreviewPanel
-        file={previewFile}
-        sources={previewSources}
-        isOpen={isPreviewOpen}
-        onClose={closePreview}
-      />
+      {/* One slot and one page: uploads, web sources and generated documents all
+          render in the same preview panel, so there is never a second panel
+          competing with the first, and the branches are mutually exclusive by
+          construction rather than by remembering to clear the other kind. */}
+      {structuredDocPreview && (
+        <div className="relative h-full shrink-0 m-2 rounded-[16px] border border-[var(--border)] bg-[var(--surface)] overflow-hidden" style={{ width: previewExpanded ? "100%" : `${Math.round(previewRatio * 100)}%`, minWidth: 360, maxWidth: previewExpanded ? "100%" : 760 }}>
+          <div
+            role="separator"
+            aria-orientation="vertical"
+            tabIndex={0}
+            onPointerDown={(e) => {
+              e.preventDefault();
+              const contentRect = contentRef.current?.getBoundingClientRect();
+              if (!contentRect) return;
+              const startX = e.clientX;
+              const startRatio = previewRatio;
+              const min = 360;
+              const max = contentRect.width - 420;
+              const onMove = (ev: PointerEvent) => {
+                const delta = startX - ev.clientX;
+                const newWidth = startRatio * contentRect.width + delta;
+                const clamped = Math.min(max, Math.max(min, newWidth));
+                setPreviewRatio(clamped / contentRect.width);
+              };
+              const onUp = () => {
+                window.removeEventListener("pointermove", onMove);
+                window.removeEventListener("pointerup", onUp);
+                try { localStorage.setItem("orcachat_preview_ratio", String(previewRatio)); } catch {}
+              };
+              (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
+              window.addEventListener("pointermove", onMove);
+              window.addEventListener("pointerup", onUp);
+            }}
+            onDoubleClick={() => { setPreviewRatio(0.5); try { localStorage.setItem("orcachat_preview_ratio", "0.5"); } catch {} }}
+            className="absolute left-0 top-0 z-10 h-full w-3 cursor-col-resize"
+            style={{ touchAction: "none" }}
+          />
+          <PdfPreviewPanel url={`/api/documents/${structuredDocPreview.id}/download?format=${structuredDocPreview.format}`} title={structuredDocPreview.title} onClose={() => setStructuredDocPreview(null)} inline />
+        </div>
+      )}
+      {preview && (
+        <DocumentPreviewPanel
+          doc={preview.kind === "document" ? preview.document : null}
+          format={preview.kind === "document" ? preview.format : "pdf"}
+          name={preview.kind === "document" ? preview.name : undefined}
+          file={preview.kind === "file" ? preview.file : null}
+          sources={preview.kind === "sources" ? preview.sources : null}
+          onClose={closePreview}
+        />
+      )}
       </div>
 
       {showModelsManager && (

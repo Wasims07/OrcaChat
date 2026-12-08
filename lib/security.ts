@@ -115,6 +115,65 @@ export function sanitizeErrorMessage(text: string, maxLen = 300): string {
 }
 
 // ---------------------------------------------------------------
+// SSRF guard for user-supplied provider base URLs.
+//
+// Provider endpoints entered by users are fetched server-side (chat proxy and
+// key verification). Public internet hosts are fine, but link-local addresses
+// — which include cloud metadata services such as 169.254.169.254 on
+// AWS/GCP/Azure/OCI — would let a caller reach the deployment's internal or
+// cloud-instance endpoints. Private ranges (127.0.0.1, 10.x, 192.168.x) stay
+// ALLOWED so self-hosted Ollama / LM Studio still work.
+//
+// NOTE: this is a static check. True DNS-rebinding protection would require
+// resolving the host at request time and verifying the resolved address.
+// ---------------------------------------------------------------
+export function isBlockedProviderUrl(url: string): boolean {
+  const u = (url || "").trim();
+  if (!u) return false;
+
+  let parsed: URL;
+  try {
+    parsed = new URL(u);
+  } catch {
+    return true; // unparseable → refuse rather than guess.
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return true;
+  // Credentials in the URL (http://user:pass@host/…) can smuggle keys or
+  // defeat host checks — never allowed.
+  if (parsed.username || parsed.password) return true;
+
+  const host = parsed.hostname.toLowerCase();
+  // URL.hostname keeps brackets for IPv6 literals.
+  const ipv6 = host.startsWith("[") ? host.slice(1, -1) : host;
+
+  // Unspecified / wildcard addresses are never a valid target.
+  if (ipv6 === "::" || ipv6 === "0:0:0:0:0:0:0:0") return true;
+  // IPv6 link-local.
+  if (ipv6.toLowerCase().startsWith("fe80:")) return true;
+  // IPv6-mapped link-local IPv4 (::ffff:169.254.169.254).
+  if (/::ffff:(?:0|169\.254)\./i.test(ipv6)) return true;
+
+  // Known internal/metadata hostnames.
+  if (
+    /^metadata\b|\.metadata\.internal$|kubernetes\.default\.svc|\binstance-data\b/i.test(host)
+  ) {
+    return true;
+  }
+
+  if (host === "0.0.0.0") return true;
+
+  // IPv4 link-local range 169.254.0.0/16.
+  const m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host);
+  if (m) {
+    const octets = [m[1], m[2], m[3], m[4]].map(Number);
+    if (octets.some((o) => o > 255)) return true; // malformed octets
+    if (octets[0] === 169 && octets[1] === 254) return true;
+  }
+
+  return false;
+}
+
+// ---------------------------------------------------------------
 // HTML sanitizer for user-supplied documents (docx/xlsx previews).
 //
 // The app renders these with dangerouslySetInnerHTML, so the HTML must be

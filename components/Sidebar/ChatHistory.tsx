@@ -10,6 +10,7 @@ import {
 } from "lucide-react";
 
 import ChatMenu from "@/components/Sidebar/ChatMenu";
+import { useT } from "@/lib/i18n";
 import { getChatSessions, ensureChatsLoaded, ChatSession } from "@/lib/chatStorage";
 
 type ChatHistoryProps = {
@@ -25,6 +26,7 @@ export default function ChatHistory({
   onChatUpdate,
   activeChatId,
 }: ChatHistoryProps) {
+  const t = useT();
   const [chats, setChats] = useState<ChatSession[]>([]);
   const [openMenu, setOpenMenu] = useState<string | null>(null);
   const [openUpward, setOpenUpward] = useState(false);
@@ -100,7 +102,7 @@ export default function ChatHistory({
       const diff = now.getTime() - date.getTime();
       const hours = Math.floor(diff / (1000 * 60 * 60));
       const minutes = Math.floor((diff % (1000 * 60 * 60)) / (1000 * 60));
-      if (hours === 0 && minutes === 0) return "Just now";
+      if (hours === 0 && minutes === 0) return t("settings.time.justNow");
       if (hours === 0) return `${minutes}m`;
       return `${hours}h`;
     }
@@ -135,11 +137,11 @@ export default function ChatHistory({
 
       {chats.length > 0 && (
         <div className="flex h-[30px] items-center justify-between px-2 pb-1">
-          <span className="flex items-center gap-2 text-[11px] font-semibold uppercase tracking-[0.1em] text-[#8b949e]">
-            <MessageSquare size={12} strokeWidth={2} className="text-[#8b949e]" />
-            Chats
+          <span className="flex items-center gap-2 text-[11px] font-semibold uppercase tracking-[0.1em] text-[#9a9a9a]">
+            <MessageSquare size={12} strokeWidth={2} className="text-[#9a9a9a]" />
+            {t("history.chats")}
           </span>
-          <span className="rounded-md border border-[#30363d] bg-[#21262d] px-1.5 py-0.5 text-[10px] font-medium text-[#8b949e]">
+          <span className="rounded-md border border-[#333333] bg-[#242424] px-1.5 py-0.5 text-[10px] font-medium text-[#9a9a9a]">
             {chats.length}
           </span>
         </div>
@@ -147,7 +149,7 @@ export default function ChatHistory({
 
       {pinnedChats.length > 0 && (
         <>
-          <SectionTitle icon={<Pin size={12} />} title="Pinned" />
+          <SectionTitle icon={<Pin size={12} />} title={t("history.pinned")} />
           <div className="space-y-0.5">
             {pinnedChats.map((chat) => (
               <ChatItem
@@ -170,7 +172,7 @@ export default function ChatHistory({
 
       {todayChats.length > 0 && (
         <>
-          <SectionTitle icon={<Clock size={12} />} title="Today" marginTop />
+          <SectionTitle icon={<Clock size={12} />} title={t("history.today")} marginTop />
           <div className="space-y-0.5">
             {todayChats.map((chat) => (
               <ChatItem
@@ -193,7 +195,7 @@ export default function ChatHistory({
 
       {historyChats.length > 0 && (
         <>
-          <SectionTitle icon={<History size={12} />} title="Chat History" marginTop />
+          <SectionTitle icon={<History size={12} />} title={t("history.title")} marginTop />
           <div className="space-y-0.5">
             {historyChats.map((chat) => (
               <ChatItem
@@ -216,8 +218,8 @@ export default function ChatHistory({
 
       {chats.length === 0 && (
         <div className="flex flex-col items-center justify-center h-[200px] text-center">
-          <p className="text-[#8b949e] text-sm">No chats yet</p>
-          <p className="text-[#8b949e] text-xs mt-1">Start a new conversation</p>
+          <p className="text-[#9a9a9a] text-sm">{t("history.empty")}</p>
+          <p className="text-[#9a9a9a] text-xs mt-1">{t("history.emptyHint")}</p>
         </div>
       )}
 
@@ -250,8 +252,8 @@ function SectionTitle({
         ${marginTop ? "mt-3" : ""}
       `}
     >
-      <span className="text-[#8b949e]">{icon}</span>
-      <span className="text-[11px] font-semibold uppercase tracking-[0.1em] text-[#8b949e]">
+      <span className="text-[#9a9a9a]">{icon}</span>
+      <span className="text-[11px] font-semibold uppercase tracking-[0.1em] text-[#9a9a9a]">
         {title}
       </span>
     </div>
@@ -285,6 +287,7 @@ function ChatItem({
   onChatUpdate: () => void;
   menuRef: (el: HTMLDivElement | null) => void;
 }) {
+  const t = useT();
   const highlighted = active || menuOpen;
 
   return (
@@ -308,31 +311,31 @@ function ChatItem({
           duration-150
 
           ${highlighted
-            ? "bg-[#21262d] text-[#c9d1d9]"
-            : "text-[#8b949e] hover:bg-[#161b22] hover:text-[#c9d1d9]"
+            ? "bg-[#242424] text-[#d4d4d4]"
+            : "text-[#9a9a9a] hover:bg-[#121212] hover:text-[#d4d4d4]"
           }
         `}
       >
 
         {active && (
-          <span className="absolute left-0 top-1/2 h-[18px] w-[3px] -translate-y-1/2 rounded-full bg-[#8C8C8C]" />
+          <span className="absolute left-0 top-1/2 h-[18px] w-[3px] -translate-y-1/2 rounded-full bg-[#8c8c8c]" />
         )}
 
         {chat.isPinned ? (
-          <Pin size={12} className="shrink-0 text-[#8b949e]" />
+          <Pin size={12} className="shrink-0 text-[#9a9a9a]" />
         ) : (
-          <span className="shrink-0 text-[#6e7681] transition-colors group-hover/chat:text-[#8b949e]">
+          <span className="shrink-0 text-[#7a7a7a] transition-colors group-hover/chat:text-[#9a9a9a]">
             <MessageSquare size={12} strokeWidth={1.8} />
           </span>
         )}
 
         <span className="flex min-w-0 flex-1 items-center pr-6">
           <span className={`truncate text-[14px] leading-5 ${active ? "font-medium" : "font-normal"}`}>
-            {chat.title || "New Chat"}
+            {chat.title || t("sidebar.newChat")}
           </span>
         </span>
 
-        <span className="shrink-0 text-[10px] text-[#8b949e] font-light">
+        <span className="shrink-0 text-[10px] text-[#9a9a9a] font-light">
           {getTimeDisplay(chat.updatedAt)}
         </span>
 
@@ -357,11 +360,11 @@ function ChatItem({
           transition-all
 
           ${highlighted
-            ? "bg-[#1f6feb]/15 text-[#58a6ff]"
-            : "text-[#8b949e] opacity-0 group-hover:opacity-100 hover:bg-[#1c2128] hover:text-[#c9d1d9]"
+            ? "bg-[#3a3a3a]/15 dc-l-at text-[#e5e5e5] dc-l-a"
+            : "text-[#9a9a9a] opacity-0 group-hover:opacity-100 hover:bg-[#1a1a1a] hover:text-[#d4d4d4]"
           }
         `}
-        title="Chat options"
+        title={t("history.options")}
       >
         <MoreHorizontal size={14} strokeWidth={2} />
       </button>

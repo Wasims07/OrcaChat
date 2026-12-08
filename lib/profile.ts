@@ -36,11 +36,22 @@ export function setUserName(name: string): void {
   window.dispatchEvent(new Event(PROFILE_UPDATED_EVENT));
 }
 
-export type Theme = "dark" | "light";
+export type Theme = "dark" | "light" | "system";
+
+export function resolveTheme(theme: Theme): "dark" | "light" {
+  if (theme === "system") {
+    if (typeof window !== "undefined" && window.matchMedia("(prefers-color-scheme: light)").matches) {
+      return "light";
+    }
+    return "dark";
+  }
+  return theme;
+}
 
 export function getTheme(): Theme {
   const theme = safeGet(THEME_KEY);
-  return theme === "light" ? "light" : "dark";
+  if (theme === "light" || theme === "dark" || theme === "system") return theme;
+  return "system";
 }
 
 export function setTheme(theme: Theme): void {
@@ -51,7 +62,9 @@ export function setTheme(theme: Theme): void {
 
 export function applyTheme(theme: Theme): void {
   if (typeof document === "undefined") return;
-  document.documentElement.setAttribute("data-theme", theme);
+  const resolved = resolveTheme(theme);
+  document.documentElement.setAttribute("data-theme", resolved);
+  document.documentElement.style.colorScheme = resolved;
 }
 
 // =========================================

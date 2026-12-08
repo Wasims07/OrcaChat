@@ -3,6 +3,7 @@ import { verifyApiKey } from "@/lib/apiValidation";
 import {
   MAX_REQUEST_BODY_BYTES,
   getClientToken,
+  isBlockedProviderUrl,
 } from "@/lib/security";
 import { RedisSlidingWindowRateLimiter } from "@/lib/redisRateLimiter";
 
@@ -54,6 +55,7 @@ export async function POST(req: NextRequest) {
       );
     }
     const apiKey = typeof body?.apiKey === "string" ? body.apiKey.trim() : "";
+    const baseUrl = typeof body?.baseUrl === "string" ? body.baseUrl : undefined;
 
     if (!apiKey) {
       return new Response(
@@ -68,9 +70,25 @@ export async function POST(req: NextRequest) {
       );
     }
 
+    // SSRF guard — the server must never probe link-local / metadata addresses.
+    if (baseUrl && isBlockedProviderUrl(baseUrl)) {
+      return new Response(
+        JSON.stringify({
+          valid: false,
+          status: "unknown",
+          provider: "Unknown",
+          message:
+            "That provider URL was blocked: it points at an internal or link-local address (a common SSRF target). Use your provider's public API endpoint instead.",
+          error:
+            "That provider URL was blocked: internal or link-local addresses are not allowed.",
+        }),
+        { status: 400, headers: { "Content-Type": "application/json" } }
+      );
+    }
+
     const result = await verifyApiKey({
       apiKey,
-      baseUrl: typeof body?.baseUrl === "string" ? body.baseUrl : undefined,
+      baseUrl,
       modelId: typeof body?.modelId === "string" ? body.modelId : undefined,
     });
 

@@ -17,6 +17,7 @@ import {
   deleteChatSession,
 } from "@/lib/chatStorage";
 import ConfirmDialog from "@/components/UI/ConfirmDialog";
+import { useT } from "@/lib/i18n";
 
 type ChatMenuProps = {
   chatId: string;
@@ -39,6 +40,7 @@ export default function ChatMenu({
   onChatUpdate,
   onDeleteChat,
 }: ChatMenuProps) {
+  const t = useT();
   const [isRenaming, setIsRenaming] = useState(false);
   const [newTitle, setNewTitle] = useState(chatTitle);
   const [showDeleteConfirm, setShowDeleteConfirm] = useState(false);
@@ -89,10 +91,10 @@ export default function ChatMenu({
           overflow-hidden
           rounded-md
           border
-          border-[#30363d]
-          bg-[#161b22]
+          border-[#333333]
+          bg-[#121212]
           p-2
-          shadow-[0_24px_60px_rgba(0,0,0,0.6)]
+          shadow-[0_24px_60px_rgba(0, 0, 0, 0.6)]
           backdrop-blur-sm
 
           ${openUpward ? "bottom-[32px]" : "top-[32px]"}
@@ -108,26 +110,26 @@ export default function ChatMenu({
               flex-1
               rounded-md
               border
-              border-[#30363d]
-              bg-[#0d1117]
+              border-[#333333]
+              bg-[#0a0a0a]
               px-2.5
               py-1.5
               text-[13px]
-              text-[#c9d1d9]
+              text-[#d4d4d4]
               outline-none
-              focus:border-[#1f6feb]
+              focus:border-[#d4d4d4] dc-l-ad
             "
             autoFocus
           />
           <button
             onClick={handleRename}
-            className="rounded-md bg-[#238636] p-1.5 text-white hover:bg-[#2ea043]"
+            className="rounded-md bg-[#3a3a3a] dc-l-ab p-1.5 text-white hover:bg-[#4a4a4a] dc-l-abh"
           >
             <Check size={14} />
           </button>
           <button
             onClick={() => setIsRenaming(false)}
-            className="rounded-md bg-[#21262d] p-1.5 text-[#8b949e] hover:bg-[#30363d] hover:text-[#c9d1d9]"
+            className="rounded-md bg-[#242424] p-1.5 text-[#9a9a9a] hover:bg-[#333333] hover:text-[#d4d4d4]"
           >
             <X size={14} />
           </button>
@@ -147,10 +149,10 @@ export default function ChatMenu({
           overflow-hidden
           rounded-md
           border
-          border-[#30363d]
-          bg-[#161b22]
+          border-[#333333]
+          bg-[#121212]
           p-1.5
-          shadow-[0_24px_60px_rgba(0,0,0,0.6)]
+          shadow-[0_24px_60px_rgba(0, 0, 0, 0.6)]
           backdrop-blur-sm
 
           ${openUpward ? "bottom-[32px]" : "top-[32px]"}
@@ -158,27 +160,27 @@ export default function ChatMenu({
       >
         <MenuItem
           icon={<Pencil size={14} strokeWidth={1.7} />}
-          title="Rename"
+          title={t("history.rename")}
           onClick={() => setIsRenaming(true)}
         />
 
         <MenuItem
           icon={<Pin size={14} strokeWidth={1.7} />}
-          title={isPinned ? "Unpin" : "Pin chat"}
+          title={isPinned ? t("history.unpin") : t("history.pinChat")}
           onClick={handlePin}
         />
 
         <MenuItem
           icon={<Archive size={14} strokeWidth={1.7} />}
-          title={isArchived ? "Unarchive" : "Archive"}
+          title={isArchived ? t("settings.data.unarchive") : t("history.archive")}
           onClick={handleArchive}
         />
 
-        <div className="my-1 border-t border-[#21262d]" />
+        <div className="my-1 border-t border-[#242424]" />
 
         <MenuItem
           icon={<Trash2 size={14} strokeWidth={1.7} />}
-          title="Delete"
+          title={t("history.delete")}
           danger
           onClick={() => setShowDeleteConfirm(true)}
         />
@@ -187,10 +189,10 @@ export default function ChatMenu({
       {/* Delete Confirmation Dialog - positioned near sidebar */}
       <ConfirmDialog
         isOpen={showDeleteConfirm}
-        title="Delete Chat"
-        message={`Are you sure you want to delete "${chatTitle}"? This action cannot be undone.`}
-        confirmText="Delete"
-        cancelText="Cancel"
+        title={t("history.deleteTitle")}
+        message={t("history.deleteMessage", { title: chatTitle })}
+        confirmText={t("history.delete")}
+        cancelText={t("common.cancel")}
         onConfirm={handleDelete}
         onCancel={() => setShowDeleteConfirm(false)}
         danger
@@ -231,8 +233,8 @@ function MenuItem({
         transition-all
 
         ${danger
-          ? "text-[#f85149] hover:bg-[#f85149]/10"
-          : "text-[#8b949e] hover:bg-[#1c2128] hover:text-[#c9d1d9]"
+          ? "text-[#f5f5f5] hover:bg-[#3a3a3a]/10"
+          : "text-[#9a9a9a] hover:bg-[#1a1a1a] hover:text-[#d4d4d4]"
         }
       `}
     >
@@ -244,7 +246,7 @@ function MenuItem({
           items-center
           justify-center
 
-          ${danger ? "text-[#f85149]" : "text-[#8b949e]"}
+          ${danger ? "text-[#f5f5f5]" : "text-[#9a9a9a]"}
         `}
       >
         {icon}

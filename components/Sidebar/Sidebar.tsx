@@ -5,15 +5,19 @@ import {
   Plus,
   PanelLeftClose,
   User,
+  StickyNote,
+  Settings as SettingsIcon,
 } from "lucide-react";
 
 import ChatHistory from "@/components/Sidebar/ChatHistory";
-import UserMenu from "@/components/Sidebar/UserMenu";
+import ChatSearch from "@/components/Sidebar/ChatSearch";
 import SettingsModal from "@/components/Settings/SettingsModal";
+import { useT } from "@/lib/i18n";
 import {
   getUserName,
   PROFILE_UPDATED_EVENT,
   getTheme,
+  resolveTheme,
   THEME_UPDATED_EVENT,
 } from "@/lib/profile";
 
@@ -22,7 +26,9 @@ type SidebarProps = {
   onClose: () => void;
   activeChatId?: string | null;
   onNewChat?: () => void;
+  onOpenNotes?: () => void;
   onSelectChat?: (chatId: string) => void;
+  onSelectSearchHit?: (chatId: string, messageId: number) => void;
   onDeleteChat?: (chatId: string) => void;
   onRequestOpen?: () => void;
 };
@@ -32,11 +38,13 @@ export default function Sidebar({
   onClose,
   activeChatId,
   onNewChat,
+  onOpenNotes,
   onSelectChat,
+  onSelectSearchHit,
   onDeleteChat,
   onRequestOpen,
 }: SidebarProps) {
-  const [showUserMenu, setShowUserMenu] = useState(false);
+  const t = useT();
   const [showSettings, setShowSettings] = useState(false);
   const [settingsLegalView, setSettingsLegalView] = useState<
     "terms" | "privacy" | null
@@ -53,12 +61,12 @@ export default function Sidebar({
     // synchronous setState out of the effect body.
     const t = setTimeout(() => {
       setMounted(true);
-      setTheme(getTheme());
+      setTheme(resolveTheme(getTheme()));
     }, 0);
     const onProfile = () => {
       setUserName(getUserName());
     };
-    const onTheme = () => setTheme(getTheme());
+    const onTheme = () => setTheme(resolveTheme(getTheme()));
     window.addEventListener(PROFILE_UPDATED_EVENT, onProfile);
     window.addEventListener(THEME_UPDATED_EVENT, onTheme);
     return () => {
@@ -98,8 +106,18 @@ export default function Sidebar({
     closeOnMobile();
   };
 
+  const handleNotesClick = () => {
+    onOpenNotes?.();
+    closeOnMobile();
+  };
+
   const handleSelectChat = (id: string) => {
     onSelectChat?.(id);
+    closeOnMobile();
+  };
+
+  const handleSearchHit = (chatId: string, messageId: number) => {
+    onSelectSearchHit?.(chatId, messageId);
     closeOnMobile();
   };
 
@@ -128,8 +146,8 @@ export default function Sidebar({
           flex-col
           overflow-hidden
           border-r
-          border-[#21262d]
-          bg-[#0d1117]
+          border-[#242424]
+          bg-[#0a0a0a]
           shadow-2xl
           animate-in
           slide-in-from-left
@@ -147,34 +165,36 @@ export default function Sidebar({
             HEADER — BRAND
         ===================== */}
 
-        <div className="relative flex h-[60px] shrink-0 items-center px-4 border-b border-[#21262d]">
+        <div className="relative flex h-[60px] shrink-0 items-center px-4 border-b border-[#242424]">
           {/* eslint-disable-next-line @next/next/no-img-element */}
           <img
-            src="/orca-logo.png"
+            src="/brand/icon-dark.svg"
             alt=""
             aria-hidden="true"
             draggable={false}
-            className="mr-2.5 h-8 w-8 shrink-0 object-contain transition select-none"
-            style={{
-              filter:
-                mounted && theme === "light"
-                  ? "invert(1) brightness(0)"
-                  : "none",
-            }}
+            className="mr-2.5 h-8 w-8 shrink-0 object-contain select-none hidden dark:block"
+          />
+          {/* eslint-disable-next-line @next/next/no-img-element */}
+          <img
+            src="/brand/icon-light.svg"
+            alt=""
+            aria-hidden="true"
+            draggable={false}
+            className="mr-2.5 h-8 w-8 shrink-0 object-contain select-none block dark:hidden"
           />
           <div className="leading-none">
-            <span className="block text-[16px] font-semibold tracking-[-0.01em] text-[#c9d1d9]">
+            <span className="block text-[16px] font-semibold tracking-[-0.01em] text-[#d4d4d4]">
               OrcaChat
             </span>
-            <span className="mt-1 block text-[10px] font-medium uppercase tracking-[0.14em] text-[#8b949e]">
-              Workspace
+            <span className="mt-1 block text-[10px] font-medium uppercase tracking-[0.14em] text-[#9a9a9a]">
+              {t("sidebar.workspace")}
             </span>
           </div>
 
           <button
             onClick={onClose}
-            className="ml-auto flex h-8 w-8 items-center justify-center rounded-md text-[#8b949e] transition-all hover:bg-[#21262d] hover:text-[#c9d1d9] active:scale-95"
-            title="Close sidebar"
+            className="ml-auto flex h-8 w-8 items-center justify-center rounded-md text-[#9a9a9a] transition-all hover:bg-[#242424] hover:text-[#d4d4d4] active:scale-95"
+            title={t("sidebar.close")}
           >
             <PanelLeftClose size={17} strokeWidth={1.6} />
           </button>
@@ -187,76 +207,70 @@ export default function Sidebar({
         <div className="px-3 pt-3">
           <button
             onClick={handleNewChatClick}
-            className="dc-new-chat group relative flex h-[42px] w-full items-center gap-2.5 overflow-hidden rounded-md border border-[#30363d] bg-[#21262d] px-3.5 text-left text-[14px] font-medium text-[#c9d1d9] transition-all duration-200 hover:border-[#3fb950] hover:bg-[#30363d] active:scale-[0.99]"
+            className="dc-new-chat group relative flex h-[42px] w-full items-center gap-2.5 overflow-hidden rounded-md border border-[#333333] bg-[#242424] px-3.5 text-left text-[14px] font-medium text-[#d4d4d4] transition-all duration-200 hover:border-[#d4d4d4] dc-l-adh hover:bg-[#333333] active:scale-[0.99]"
           >
-            <Plus size={17} strokeWidth={2} className="text-[#8b949e] transition-transform duration-200 group-hover:rotate-90 group-hover:text-[#c9d1d9]" />
-            <span>New Chat</span>
+            <Plus size={17} strokeWidth={2} className="text-[#9a9a9a] transition-transform duration-200 group-hover:rotate-90 group-hover:text-[#d4d4d4]" />
+            <span>{t("sidebar.newChat")}</span>
+          </button>
+
+          <button
+            onClick={handleNotesClick}
+            className="group mt-2 flex h-[42px] w-full items-center gap-2.5 rounded-md border border-transparent px-3.5 text-left text-[14px] font-medium text-[#9a9a9a] transition-all duration-200 hover:border-[#333333] hover:bg-[#121212] hover:text-[#d4d4d4] active:scale-[0.99]"
+          >
+            <StickyNote size={17} strokeWidth={2} className="text-[#9a9a9a] transition-colors duration-200 group-hover:text-[#d4d4d4]" />
+            <span>{t("sidebar.notes")}</span>
           </button>
         </div>
 
         {/* DIVIDER */}
 
-        <div className="mx-4 my-3 border-t border-[#21262d]" />
+        <div className="mx-4 my-3 border-t border-[#242424]" />
 
         {/* =====================
-            CHAT HISTORY
+            CHAT HISTORY + SEARCH
         ===================== */}
 
-        <ChatHistory
-          onSelectChat={handleSelectChat}
-          onDeleteChat={onDeleteChat}
-          activeChatId={activeChatId}
-        />
+        <ChatSearch onOpenHit={handleSearchHit}>
+          <ChatHistory
+            onSelectChat={handleSelectChat}
+            onDeleteChat={onDeleteChat}
+            activeChatId={activeChatId}
+          />
+        </ChatSearch>
 
         {/* =====================
             USER SECTION
         ===================== */}
 
-        <div className="relative shrink-0 border-t border-[#21262d] bg-[#161b22] p-2.5">
+        <div className="relative shrink-0 border-t border-[#242424] bg-[#121212] p-2.5">
           <button
-            onClick={() => setShowUserMenu(!showUserMenu)}
-            className="dc-profile-btn group flex h-[52px] w-full items-center gap-3 rounded-md px-2.5 text-left transition-all hover:bg-[#21262d]"
+            onClick={() => setShowSettings(true)}
+            title={t("sidebar.settings")}
+            aria-label={t("sidebar.openSettings")}
+            className="dc-profile-btn group flex h-[52px] w-full items-center gap-3 rounded-md px-2.5 text-left transition-all hover:bg-[#242424]"
           >
             {/* AVATAR */}
             <div className="relative shrink-0">
-              <div className="relative flex h-9 w-9 items-center justify-center rounded-full bg-[#21262d] text-[#8b949e]">
+              <div className="relative flex h-9 w-9 items-center justify-center rounded-full bg-[#242424] text-[#9a9a9a]">
                 <User size={18} strokeWidth={2} />
               </div>
             </div>
 
             {/* USER INFO */}
             <div className="min-w-0 flex-1">
-              <p className="truncate text-[14px] font-medium leading-5 text-[#c9d1d9]">
+              <p className="truncate text-[14px] font-medium leading-5 text-[#d4d4d4]">
                 {userName}
               </p>
-              <p className="truncate text-[12px] leading-4 text-[#8b949e]">
-                Privacy-first AI chat
+              <p className="truncate text-[12px] leading-4 text-[#9a9a9a]">
+                {t("sidebar.tagline")}
               </p>
             </div>
 
-            {/* THREE DOTS */}
-            <span
-              className={`flex h-7 w-7 items-center justify-center rounded-md text-[#8b949e] transition-all ${
-                showUserMenu
-                  ? "bg-[#21262d] text-[#c9d1d9]"
-                  : "group-hover:bg-[#21262d] group-hover:text-[#c9d1d9]"
-              }`}
-            >
-              <svg width="16" height="16" viewBox="0 0 16 16" fill="currentColor">
-                <circle cx="8" cy="3" r="1.4" />
-                <circle cx="8" cy="8" r="1.4" />
-                <circle cx="8" cy="13" r="1.4" />
-              </svg>
+            {/* SETTINGS */}
+            <span className="flex h-7 w-7 items-center justify-center rounded-md text-[#9a9a9a] transition-all group-hover:bg-[#242424] group-hover:text-[#d4d4d4]">
+              <SettingsIcon size={16} strokeWidth={1.8} />
             </span>
           </button>
-
-          {/* User Menu */}
-          {showUserMenu && (
-            <UserMenu
-              onClose={() => setShowUserMenu(false)}
-              onOpenSettings={() => setShowSettings(true)}
-            />
-          )}
         </div>
       </aside>
 

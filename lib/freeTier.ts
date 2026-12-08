@@ -79,12 +79,3 @@ export function consumeFreeTierChat(
   persist();
   return { allowed: true, remaining: Math.max(0, FREE_TIER_LIMIT - next) };
 }
-
-// Reset the free-tier usage for one chat, or for every chat when omitted.
-export function resetFreeTierUsage(chatId?: string): void {
-  if (typeof window === "undefined") return;
-  const map = readMap();
-  if (chatId) delete map[chatId];
-  else Object.keys(map).forEach((k) => delete map[k]);
-  persist();
-}

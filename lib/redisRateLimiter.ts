@@ -13,7 +13,9 @@ import Redis from "ioredis";
 
 let redis: Redis | null = null;
 
-function getRedis(): Redis | null {
+// Shared accessor so other server-only modules (e.g. the daily image quota)
+// reuse this one connection instead of opening a second client per process.
+export function getRedis(): Redis | null {
   const url = process.env.REDIS_URL;
   if (!url) return null;
   if (!redis) {

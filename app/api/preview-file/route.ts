@@ -1,6 +1,5 @@
 import { NextRequest, NextResponse } from "next/server";
-import mammoth from "mammoth";
-import * as XLSX from "xlsx";
+import { createRequire } from "node:module";
 import {
   MAX_REQUEST_BODY_BYTES,
   getClientToken,
@@ -10,6 +9,27 @@ import {
 import { RedisSlidingWindowRateLimiter } from "@/lib/redisRateLimiter";
 
 export const runtime = "nodejs";
+
+// `mammoth` and `xlsx` are large CommonJS packages. Loading them at module scope
+// made every request to this route pay for both, even for a plain text preview.
+// Resolve them against this file on first use instead, and reuse the result.
+const require = createRequire(import.meta.url);
+
+type MammothModule = typeof import("mammoth");
+type XlsxModule = typeof import("xlsx");
+
+let mammothModule: MammothModule | undefined;
+let xlsxModule: XlsxModule | undefined;
+
+function getMammoth(): MammothModule {
+  if (!mammothModule) mammothModule = require("mammoth") as MammothModule;
+  return mammothModule;
+}
+
+function getXlsx(): XlsxModule {
+  if (!xlsxModule) xlsxModule = require("xlsx") as XlsxModule;
+  return xlsxModule;
+}
 
 // Preview conversion can be resource-heavy — throttle it gently.
 const limiter = new RedisSlidingWindowRateLimiter(20, 60_000, "preview");
@@ -81,10 +101,10 @@ export async function POST(req: NextRequest) {
     // Word documents (.docx)
     if (ext === "docx") {
       if (mode === "text") {
-        const result = await mammoth.extractRawText({ buffer: buf });
+        const result = await getMammoth().extractRawText({ buffer: buf });
         return NextResponse.json({ format: "text", text: result.value });
       }
-      const result = await mammoth.convertToHtml({ buffer: buf });
+      const result = await getMammoth().convertToHtml({ buffer: buf });
       // HTML rendering uses dangerouslySetInnerHTML — sanitize first.
       return NextResponse.json({ format: "html", html: sanitizeUploadedHtml(result.value) });
     }
@@ -100,7 +120,7 @@ export async function POST(req: NextRequest) {
 
     // Excel workbooks (.xlsx / .xls)
     if (ext === "xlsx" || ext === "xls") {
-      const workbook = XLSX.read(buf, { type: "buffer" });
+      const workbook = getXlsx().read(buf, { type: "buffer" });
       const sheetNames: string[] = workbook.SheetNames;
 
       if (sheetNames.length === 0) {
@@ -112,7 +132,7 @@ export async function POST(req: NextRequest) {
 
       if (mode === "text") {
         const parts = sheetNames.map((name) => {
-          const rows = XLSX.utils.sheet_to_json<unknown[]>(
+          const rows = getXlsx().utils.sheet_to_json<unknown[]>(
             workbook.Sheets[name],
             { header: 1 }
           );
@@ -131,7 +151,7 @@ export async function POST(req: NextRequest) {
         Math.min(requestedIndex, sheetNames.length - 1)
       );
       const activeSheet = sheetNames[activeIndex];
-      const html = XLSX.utils.sheet_to_html(workbook.Sheets[activeSheet], {
+      const html = getXlsx().utils.sheet_to_html(workbook.Sheets[activeSheet], {
         header: "",
       });
 

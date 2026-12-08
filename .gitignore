@@ -37,6 +37,15 @@ yarn-error.log*
 .env*
 !.env.example
 
+# local dev server logs
+.dev-server.log
+dev-*.log
+dev-*.err
+
+# local agent instructions (not part of the project)
+AGENTS.md
+CLAUDE.md
+
 # vercel
 .vercel
 

@@ -15,13 +15,21 @@ export const runtime = "nodejs";
 // v1.1.1 under src/node_modules — never to a differently-typed build hoisted
 // higher in node_modules (which would break the runtime and the type checks).
 const require = createRequire(import.meta.url);
-const pdfParse = require("pdf-parse") as (
-  data: Buffer
-) => Promise<{
+
+type PdfParse = (data: Buffer) => Promise<{
   text?: string;
   numpages?: number;
   info?: Record<string, unknown>;
 }>;
+
+let pdfParseModule: PdfParse | undefined;
+
+// `pdf-parse` ships a large test fixture; require it only for a validated PDF
+// upload rather than on every cold start of this route.
+function getPdfParse(): PdfParse {
+  if (!pdfParseModule) pdfParseModule = require("pdf-parse") as PdfParse;
+  return pdfParseModule;
+}
 
 // PDF parsing is resource-heavy — throttle it gently.
 const limiter = new RedisSlidingWindowRateLimiter(20, 60_000, "parse-pdf");
@@ -87,7 +95,7 @@ export async function POST(req: NextRequest) {
         );
       }
 
-      const data = await pdfParse(buffer);
+      const data = await getPdfParse()(buffer);
       const text = data?.text || "";
       const pages = data?.numpages || 0;
 
